@@ -149,6 +149,7 @@ tables:
     columns:
       name:          {aliases: [customer_name, vendor_name, company_name]}
       complete_name: {label: full name, description: "Company, Contact name"}
+      employee:      {label: is an employee, description: "true for an employee's own contact record, NULL (not false) on every other partner: test it with COALESCE(employee, FALSE) = FALSE, never NOT employee (that drops every customer)"}
       is_company:    {label: is company, description: "true for a company, false for a person; customers can be either, so don't use it to find customers"}
       parent_id:     {label: parent company, aliases: [employer, organisation], description: "on a contact person, the company they work for"}
       commercial_partner_id: {label: commercial entity, aliases: [top_level_company], description: "the company a partner belongs to (itself for a company); group company totals on this"}
@@ -172,18 +173,30 @@ tables:
       # separately from their company. Our own companies
       # (res_company.partner_id, e.g. "AU Company") are never customers or
       # vendors. This includes vendors and prospects: Odoo has no reliable
-      # "is a customer" flag (customer_rank is often 0).
+      # "is a customer" flag (customer_rank is often 0). Staff are not
+      # customers: an employee's own contact record is a top-level person
+      # too, so it is excluded by res_partner.employee (true on every
+      # employee's partner in this database, checked 2 Dec 2026). The flag
+      # is NULL, not false, on other partners: "NOT employee" is NULL for
+      # them and dropped every customer. It is written as COALESCE(...) =
+      # FALSE because the prompt shows the predicate as sqlglot re-renders
+      # it, and "IS NOT TRUE" came out as "NOT employee IS TRUE", which the
+      # model copied as "NOT employee". The flag is on res_partner itself, so every role
+      # keeps the term - a check through hr_employee would drop it for
+      # every role but hr.
       customer:
         predicate: >-
           res_partner.commercial_partner_id = res_partner.id
           AND res_partner.active
+          AND COALESCE(res_partner.employee, FALSE) = FALSE
           AND NOT EXISTS (SELECT 1 FROM res_company rc
                           WHERE rc.partner_id = res_partner.id)
         aliases: [client]
         description: >-
           any active top-level partner (a company, or a person who isn't a
-          contact at a company), not one of our own companies - whether or not
-          they have ordered. Only needed to LIST customers - to look one up by
+          contact at a company), not one of our own companies and not an
+          employee - whether or not they have ordered. Only needed to LIST
+          customers - to look one up by
           name, filter on the name alone. Customers who have ordered: add
           EXISTS a confirmed sale_order (state = 'sale') whose partner's
           commercial_partner_id is the customer
@@ -364,9 +377,12 @@ tables:
     label: vendor price
     aliases: [supplier_price, vendor_pricelist, purchase_price]
     description: >-
-      What a vendor (partner_id) charges for a product (product_tmpl_id,
-      or one variant in product_id), from min_qty, with lead time delay
-      (days), valid date_start to date_end.
+      What a vendor (partner_id) charges for a product, from min_qty, with
+      lead time delay (days), valid date_start to date_end. Join products
+      on product_tmpl_id (product_template.id; for variants,
+      product_product.product_tmpl_id = product_supplierinfo.product_tmpl_id):
+      product_id is usually null, so joining on it finds nothing. There is
+      no name column - the vendor is partner_id.
     columns:
       partner_id: {label: vendor, aliases: [supplier]}
       delay:      {label: lead time, aliases: [lead_time_days]}
@@ -524,8 +540,12 @@ tables:
       untaxed or before tax: then amount_untaxed. There is no
       scheduled_date or effective_date here: date_planned is the expected
       arrival. When goods actually arrived is stock_picking.date_done (the
-      receipt's origin = purchase_order.name). Late receipts, on-time rates
-      and delivery times per vendor: use vendor_delay_report.
+      receipt's origin = purchase_order.name). Delivery time (lead time)
+      per vendor: done receipt moves, stock_move.date -
+      purchase_order.date_approve, joined stock_move.purchase_line_id =
+      purchase_order_line.id and purchase_order_line.order_id =
+      purchase_order.id, with stock_move.state = 'done'. On-time rates:
+      vendor_delay_report.
     columns:
       name:           {label: po number, aliases: [po_no, reference]}
       partner_id:     {label: vendor, aliases: [supplier]}
@@ -650,7 +670,11 @@ tables:
     aliases: [movement, inventory_movement]
     description: >-
       A product movement from location_id to location_dest_id, usually
-      part of a transfer (picking_id). Done moves (state = 'done') are
+      part of a transfer (picking_id). A receipt's purchase order:
+      purchase_line_id -> purchase_order_line.id, then
+      purchase_order_line.order_id -> purchase_order.id (stock_picking has
+      no purchase_id); vendor delivery time = stock_move.date -
+      purchase_order.date_approve for done moves. Done moves (state = 'done') are
       the stock history. sale_line_id / purchase_line_id / production_id
       link it to its order. value is its stock valuation. state: draft,
       waiting, confirmed, partially_available, assigned, done, cancel
@@ -672,7 +696,15 @@ tables:
 
   stock_warehouse_orderpoint:
     label: reordering rule
-    aliases: [reorder_rule, min_max, reorder_point]
+    aliases: [reorder_rule, min_max, reorder_point, reorder_threshold,
+              reorder_level, minimum_stock, reordering, reorder_quantity]
+    description: >-
+      The reorder thresholds: per product (product_id -> product_product)
+      and location (location_id), reorder when stock falls below
+      product_min_qty, up to product_max_qty. There is no reorder column
+      on product_template or product_product. Below threshold: on-hand
+      stock (SUM(stock_quant.quantity) in internal locations for the
+      product) < product_min_qty.
     columns:
       product_min_qty: {label: minimum quantity, aliases: [reorder_level]}
       product_max_qty: {label: maximum quantity}
@@ -698,7 +730,13 @@ tables:
       journal entry, out_receipt / in_receipt = receipts. state: draft,
       posted, cancel - only posted counts. amount_total is in the
       document currency; amount_total_signed is in AUD and negative for
-      refunds. amount_residual is what is still owed. This version has no
+      refunds. amount_residual is what is still owed (always positive).
+      ACCOUNTS RECEIVABLE (owed to us) = SUM(amount_residual) of posted
+      out_invoice minus SUM(amount_residual) of posted out_refund, with
+      payment_state IN ('not_paid', 'partial'). ACCOUNTS PAYABLE (we owe)
+      = the same with in_invoice / in_refund. Report both as positive
+      amounts. "Invoices" alone means customer invoices (out_invoice);
+      always filter move_type, or vendor bills are counted too. This version has no
       invoice analysis view: sum account_move or account_move_line. There
       is no sale_id, sale_order_id or purchase_id: invoice_origin holds the
       source order number(s) as text; whether an order has been invoiced
@@ -747,7 +785,10 @@ tables:
       unpaid:
         predicate: state = 'posted' AND payment_state IN ('not_paid', 'partial')
         aliases: [outstanding, open_invoice, receivable, payable]
-        description: posted and not fully paid
+        description: >-
+          posted and not fully paid - covers invoices AND bills, so also
+          filter move_type: out_invoice for customers / receivable,
+          in_invoice for vendors / payable
 
   account_move_line:
     label: journal item
@@ -759,7 +800,9 @@ tables:
       line_note carry no amount. For the general ledger use lines whose
       entry is posted (parent_state = 'posted'). Income accounts carry
       credits, so their balance is negative: income = -SUM(balance);
-      expenses are positive. There is no sale_line_ids, sale_order_id or
+      expenses are positive. Receivable lines (account_type =
+      asset_receivable) have a positive balance for amounts owed to us -
+      never filter on balance < 0 for receivables. There is no sale_line_ids, sale_order_id or
       purchase_line_id column here: to tell whether an order was invoiced
       use sale_order.invoice_status, and to find invoices for a customer
       use account_move (move_type = 'out_invoice', state = 'posted',
@@ -858,6 +901,7 @@ tables:
       mobile_phone: {label: work mobile}
       first_contract_date: {label: start date, aliases: [hire_date, joined, join_date, date_joined, joining_date, start_date, date_start, employment_start, commencement_date, date_contract_start, first_contract], description: "the date the employee joined - the ONLY joining / start date on hr_employee (there is no date_joined, hire_date or date_start column)"}
       current_version_id: {label: current employment details}
+      work_contact_id: {label: work contact, description: "the employee's own contact record (res_partner) - NOT a work location; the work location is hr_version.work_location_id"}
     terms:
       current_employee:
         column: active
@@ -900,7 +944,12 @@ tables:
   hr_work_location:
     label: work location
     aliases: [office, site, home_office]
-    description: "location_type: home, office, other"
+    description: >-
+      location_type: home, office, other. name is plain text. Employees
+      per location: join hr_version v ON v.id =
+      hr_employee.current_version_id, then hr_work_location ON
+      hr_work_location.id = v.work_location_id (never on
+      hr_employee.work_contact_id, which is a partner).
 
   hr_leave:
     label: time off

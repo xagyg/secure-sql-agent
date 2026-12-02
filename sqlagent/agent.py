@@ -50,7 +50,10 @@ from sqlagent.adaptive.domains import parse_context_tags
 from sqlagent.controls.row_scope import RowScopeError, apply_row_scope
 from sqlagent.execution.engines import active_dialect, active_engine
 from sqlagent.execution.sql_diagnostics import (
+    AmbiguousColumnError,
+    ambiguous_column_hint,
     diagnose_sql_error,
+    find_ambiguous_subquery_columns,
     PlaceholderError,
     UnknownColumnError,
     find_placeholders,
@@ -218,6 +221,11 @@ def _prepare_sql(sql, security, catalog, table_retry=False):
     if prepared.rewritten:
         logger.info("\n[sql after rewrite]")
         logger.info(_pretty_sql(prepared.sql))
+#    elif not prepared.failure_reason:
+#        # Every check still ran; the SQL was already in its final form
+#        # (e.g. a one-line correction with a LIMIT). Say so, so the log
+#        # shows the checks for every query that runs.
+#        logger.info("\n[sql] Checked - no rewrite needed")
 
     reason = prepared.failure_reason
     retry = None
@@ -395,6 +403,11 @@ def _check_before_running(sql, catalog):
 
       - an unfilled parameter placeholder (%s, $1, ?, :name): it would
         run against the marker itself (PlaceholderError)
+      - an unqualified column in a subquery that the subquery's own
+        table has, though an outer table has it too: the database binds
+        it to the inner table without an error, and a correlated
+        subquery then silently matches the wrong rows
+        (AmbiguousColumnError, see find_ambiguous_subquery_columns)
       - a column that isn't in the role's catalog (UnknownColumnError;
         only with query.check_columns, see find_unknown_columns)
     """
@@ -403,6 +416,12 @@ def _check_before_running(sql, catalog):
         logger.info(f"\n[sql] Pre-run check: unfilled placeholder "
                     f"{', '.join(placeholders)}")
         raise PlaceholderError(placeholders)
+    ambiguous = find_ambiguous_subquery_columns(sql, catalog)
+    if ambiguous:
+        names = ", ".join(f"{column} (means {inner}.{column}, not {outer}.{column})"
+                          for column, inner, outer in ambiguous)
+        logger.info(f"\n[sql] Pre-run check: unqualified column in a subquery - {names}")
+        raise AmbiguousColumnError(ambiguous)
     if not get_settings().query.check_columns:
         return
     unknown = find_unknown_columns(sql, catalog)
@@ -812,7 +831,7 @@ def _execute_with_correction(question, schema, sql, generated_sql, withheld,
     except Exception as ex:
         failed = ex
 
-    if isinstance(failed, (UnknownColumnError, PlaceholderError)):
+    if isinstance(failed, (UnknownColumnError, PlaceholderError, AmbiguousColumnError)):
         logger.info("[agent] Not run: correcting it first.")
     else:
         logger.warning(f"\n[SQL ERROR] {failed}")
@@ -884,6 +903,11 @@ def _correction_hint(sql, ex, security, catalog):
     """
     if isinstance(ex, PlaceholderError):
         return placeholder_hint(ex.placeholders)
+    if isinstance(ex, AmbiguousColumnError):
+        hint = ambiguous_column_hint(ex.found)
+        logger.info("\n[sql] Unqualified column hint for the correction:")
+        logger.info(hint.rstrip())
+        return hint
 
     correction_hint = ""
     diagnosis = diagnose_sql_error(sql, ex, security, catalog.semantic)

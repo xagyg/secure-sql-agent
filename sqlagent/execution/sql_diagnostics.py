@@ -625,3 +625,145 @@ def _row_sources(tree):
             yield from_clause.this
         for join in select.args.get("joins") or []:
             yield join.this
+
+
+# ---------------------------------------------------------------------------
+# An unqualified column in a subquery that an outer table also has
+# ---------------------------------------------------------------------------
+# SQL binds an unqualified column to the NEAREST table that has it. In
+#
+#     SELECT * FROM res_partner
+#     WHERE NOT EXISTS (SELECT 1 FROM res_company rc WHERE rc.partner_id = id)
+#
+# the model meant res_partner.id, but "id" is res_company.id, so the
+# filter compares each company with itself and the query silently returns
+# nothing. The database raises no error, so the correction step never
+# ran; this check finds it before the query runs.
+
+class AmbiguousColumnError(Exception):
+    """Unqualified columns in a subquery that bind to the subquery's own
+    table although an outer table has them too (a list of
+    (column, inner table, outer table) from
+    find_ambiguous_subquery_columns). The correction is told which
+    table each one binds to and to qualify them all
+    (ambiguous_column_hint)."""
+
+    def __init__(self, found):
+        self.found = list(found)
+        column, inner, outer = self.found[0]
+        super().__init__(
+            f'column "{column}" in a subquery is not qualified: it refers to '
+            f"{inner}.{column} (the subquery's table), not {outer}.{column} "
+            "from the outer query")
+
+
+def _own_catalog_tables(select, catalog):
+    """[(reference, catalog table)] for the tables in this SELECT's own
+    FROM / JOIN (not those of subqueries inside it). A source that isn't
+    a catalog table (a subquery, a function) is returned with None, as
+    its columns can't be known."""
+    sources = []
+    from_clause = select.args.get("from_") or select.args.get("from")
+    if from_clause:
+        sources.append(from_clause.this)
+    sources.extend(join.this for join in select.args.get("joins") or [])
+
+    found = []
+    for source in sources:
+        if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier):
+            full = catalog.resolve_table_name(full_table_name(source.name, source.db))
+            entry = catalog.tables.get(full) if full else None
+            found.append(((source.alias_or_name or source.name), entry))
+        else:
+            found.append((source.alias_or_name or "", None))
+    return found
+
+
+def find_ambiguous_subquery_columns(sql, catalog):
+    """
+    [(column, inner table, outer table)] for each unqualified column in a
+    subquery that is compared (=) with a column of the subquery's own
+    tables, when the subquery's table has it AND a table in an enclosing
+    query has it too - in order, each once. The database binds it to the
+    inner table without complaint, so the comparison matches the
+    subquery's table with itself (rc.partner_id = id is rc.partner_id =
+    rc.id) when the outer table was meant, and the query silently
+    returns the wrong rows. Tables are named as the SQL refers to them
+    (alias or name). [] when there are none, or the SQL can't be parsed.
+
+    Not flagged: a column only the outer table has (it binds outward, as
+    intended); one not compared with an inner column (customer_id IN
+    (SELECT customer_id FROM orders), WHERE state = 'sale' - the inner
+    table is meant); a subquery reading a source whose columns can't be
+    known (another subquery, a function), which could hide the column.
+    """
+    try:
+        tree = parse_single_sql(sql)
+    except ValueError:
+        return []
+
+    def has(entry, name):
+        return entry is not None and any(
+            c["name"].lower() == name for c in entry["columns"])
+
+    found, seen = [], set()
+    for select in tree.find_all(exp.Select):
+        if select.parent_select is None:
+            continue                          # the top-level query
+        inner = _own_catalog_tables(select, catalog)
+        if not inner or any(entry is None for _, entry in inner):
+            continue
+        for column in select.find_all(exp.Column):
+            if column.table or column.parent_select is not select:
+                continue
+            if isinstance(column.this, exp.Star) or not column.name:
+                continue
+            name = column.name.lower()
+            inner_ref = next((ref for ref, entry in inner if has(entry, name)), None)
+            if inner_ref is None:
+                continue
+            if not _compared_with_inner_column(column, inner, has):
+                continue
+            outer_ref, outer = None, select.parent_select
+            while outer is not None and outer_ref is None:
+                outer_ref = next((ref for ref, entry in _own_catalog_tables(outer, catalog)
+                                  if has(entry, name)), None)
+                outer = outer.parent_select
+            if outer_ref is None:
+                continue
+            key = (name, inner_ref.lower())
+            if key not in seen:
+                seen.add(key)
+                found.append((column.name, inner_ref, outer_ref))
+    return found
+
+
+def _compared_with_inner_column(column, inner, has):
+    """True when `column` is one side of an = whose other side is a column
+    of the subquery's own tables: qualified with one of their references,
+    or unqualified and found in one of them."""
+    parent = column.parent
+    if not isinstance(parent, exp.EQ):
+        return False
+    other = parent.expression if parent.this is column else parent.this
+    if not isinstance(other, exp.Column) or not other.name:
+        return False
+    if other.table:
+        return other.table.lower() in {ref.lower() for ref, _ in inner}
+    return any(has(entry, other.name.lower()) for _, entry in inner)
+
+
+def ambiguous_column_hint(found):
+    """The UNQUALIFIED COLUMN IN A SUBQUERY block for correct_sql()."""
+    lines = ["UNQUALIFIED COLUMN IN A SUBQUERY"]
+    for column, inner, outer in found:
+        lines.append(
+            f"- {column} in the subquery means {inner}.{column}, not "
+            f"{outer}.{column}: an unqualified column always refers to the "
+            "nearest table that has it.")
+    lines.append(
+        "- Give every table an alias - the outer table too - and qualify\n"
+        "  every column in the subquery, e.g.\n"
+        "  FROM customers c WHERE EXISTS (SELECT 1 FROM orders o\n"
+        "  WHERE o.customer_id = c.id).")
+    return "\n".join(lines) + "\n"
