@@ -33,6 +33,15 @@ table_match:
   partial_name: 5    # per name part, when only SOME parts matched
                      # (e.g. just "order" for order_details)
   column: 3          # per matching column-name word
+  # Bonus per word when a name of two or more words (table name, alias,
+  # label, business term, or a domain alias) is typed side by side and in
+  # order in the question. The points above only check that each word is
+  # SOMEWHERE in the question, so without this "invoice match" scores the
+  # same as "match the customer to the invoice". Counted once per table
+  # (or domain), for its longest such phrase; filler words ("of" in "bill
+  # of materials") don't count towards the length. Only ever added on top
+  # of a full match, so it never makes a weak match strong. 0 turns it off.
+  adjacent_phrase: 10
 
 # ---------------------------------------------------------------------------
 # Typo correction

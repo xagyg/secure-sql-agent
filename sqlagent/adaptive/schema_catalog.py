@@ -38,6 +38,7 @@ from sqlagent.adaptive.text_match import (
     COLUMN_MATCH,
     FULL_NAME_MATCH,
     GENERIC_TERMS,
+    NAMING_FILLER,
     PARTIAL_NAME_MATCH,
     TERM_MATCH,
     correct_words,
@@ -45,7 +46,9 @@ from sqlagent.adaptive.text_match import (
     word_frequency_available,
     phrase_matches,
     phrase_parts,
+    adjacent_phrase_points,
     tokenize,
+    typed_in_full,
     words,
 )
 from sqlagent.settings import get_settings
@@ -53,28 +56,8 @@ from sqlagent.settings import get_settings
 logger = logging.getLogger(__name__)
 
 
-# Words that never decide whether a phrase names a table ("bill of
-# materials", "terms and conditions").
-NAMING_FILLER = frozenset({
-    "a", "an", "the", "of", "and", "or", "for", "to", "in", "on", "at",
-    "by", "with", "from", "per",
-})
-
-
-def typed_in_full(phrase, question):
-    """
-    True if the question has the phrase's words in order, side by side:
-    "stock_move" and "stock moves" for stock_move, "sales orders" for
-    "sales order". Plurals count (tokenize()'s singulars).
-    """
-    wanted = [w for w in re.split(r"[_\s]+", phrase.lower()) if w]
-    if not wanted:
-        return False
-    said = [tokenize(w) | {w} for w in words(question.replace("_", " "))]
-    return any(
-        all(wanted[i] in said[start + i] for i in range(len(wanted)))
-        for start in range(len(said) - len(wanted) + 1)
-    )
+# NAMING_FILLER and typed_in_full() live in text_match.py (shared with
+# domain routing); they are imported above.
 
 
 # json/jsonb columns get JSON_NOTE in the schema shown to the model, unless
@@ -655,7 +638,7 @@ class SchemaCatalog:
             if restrict_to is not None and full_name not in restrict_to:
                 continue
 
-            score = self.score_table(table, terms)
+            score = self.score_table(table, terms, question)
 
             if score > 0:
                 scores.append((score, full_name))
@@ -1547,12 +1530,14 @@ class SchemaCatalog:
     # Scoring
     # ------------------------------------------------------------------
 
-    def score_table(self, table, terms):
+    def score_table(self, table, terms, question=None):
         """
         How well a table matches a question's terms (from
         text_match.tokenize). See the score constants in text_match.py.
+        With the question itself, a multi-word name typed side by side
+        also scores the adjacent-phrase bonus (see name_score()).
         """
-        score = self.name_score(table, terms)
+        score = self.name_score(table, terms, question)
 
         # Column matches, by name word and by label or alias. Each question
         # word counts once per table, however many columns it appears in,
@@ -1573,10 +1558,18 @@ class SchemaCatalog:
 
         return score + (len(column_words) + len(column_names)) * COLUMN_MATCH
 
-    def name_score(self, table, terms):
+    def name_score(self, table, terms, question=None):
         """
         The part of score_table() that says the question NAMES the table:
         its name, label, aliases and terms - without column words.
+
+        `terms` is a set, so word order is lost: "invoice match" and
+        "match ... invoice" score the same. Given the question, a naming
+        phrase of two or more words typed side by side and in order adds
+        table_match.adjacent_phrase per word of the longest such phrase,
+        so the phrase written together outranks the same words apart.
+        The bonus only comes on top of a full match, so it never moves a
+        table across the FULL_NAME_MATCH line.
         """
         score = 0
 
@@ -1609,6 +1602,10 @@ class SchemaCatalog:
             for phrase in term["phrases"]
         ):
             score += TERM_MATCH
+
+        if question:
+            score += adjacent_phrase_points(
+                self._naming_phrases(table, terms), question)
 
         return score
 

@@ -30,7 +30,13 @@ import re
 from dataclasses import dataclass, field
 
 from sqlagent.controls.security_utils import full_table_name, is_pattern
-from sqlagent.adaptive.text_match import FULL_NAME_MATCH, GENERIC_TERMS, phrase_matches, tokenize
+from sqlagent.adaptive.text_match import (
+    FULL_NAME_MATCH,
+    GENERIC_TERMS,
+    adjacent_phrase_points,
+    phrase_matches,
+    tokenize,
+)
 from sqlagent.settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -324,7 +330,7 @@ class DomainResolver:
         role_set = self._canonical_roles(roles, who)
 
         # Score every authorised table against the question once.
-        table_scores = self._table_scores(q_terms)
+        table_scores = self._table_scores(q_terms, question)
         where_table_scores = self._table_scores(where_terms) if where_terms else {}
         where_phrases = self._matched_where_phrases(where_terms)
 
@@ -334,7 +340,8 @@ class DomainResolver:
             tables = self.domain_tables.get(key)
             if not tables:
                 continue   # nothing this user can see in that domain
-            what, named = self._what_score(domain, tables, q_terms, table_scores)
+            what, named = self._what_score(domain, tables, q_terms, table_scores,
+                                           question)
             named_domain = named_domain or named
             where_score = self._where_score(domain, tables, where_terms,
                                             where_phrases, where_table_scores)
@@ -373,10 +380,12 @@ class DomainResolver:
         where_terms = self._where_terms(where) if where else set()
         return q_terms, where_terms
 
-    def _table_scores(self, terms):
-        """{table: score} for every authorised table against `terms`."""
+    def _table_scores(self, terms, question=None):
+        """{table: score} for every authorised table against `terms`.
+        With the question, a multi-word name typed side by side scores
+        the adjacent-phrase bonus too (SchemaCatalog.name_score)."""
         return {
-            name: self.catalog.score_table(table, terms)
+            name: self.catalog.score_table(table, terms, question)
             for name, table in self.catalog.tables.items()
         }
 
@@ -400,18 +409,23 @@ class DomainResolver:
             if not any(words[p] < words[q] for q in matched)
         }
 
-    def _what_score(self, domain, tables, q_terms, table_scores):
+    def _what_score(self, domain, tables, q_terms, table_scores,
+                    question=None):
         """
         (What score, whether the question names the domain): the domain's
         best-matching tables plus an explicit mention. Top table counts
         fully, 2nd half, 3rd a quarter, so a big domain can't win just by
-        having lots of weak matches.
+        having lots of weak matches. A domain alias of two or more words
+        typed side by side ("accounts payable") adds the adjacent-phrase
+        bonus on top of the explicit mention.
         """
         ranked = sorted((table_scores[t] for t in tables), reverse=True)[:3]
         what = sum(s * w for s, w in zip(ranked, (1.0, 0.5, 0.25)))
-        named = any(self._phrase_matches(a, q_terms) for a in domain["aliases"])
+        named_by = [a for a in domain["aliases"] if self._phrase_matches(a, q_terms)]
+        named = bool(named_by)
         if named:
             what += EXPLICIT_DOMAIN_POINTS
+            what += adjacent_phrase_points(named_by, question)
         return what, named
 
     def _where_score(self, domain, tables, where_terms, where_phrases,
