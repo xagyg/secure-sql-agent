@@ -248,6 +248,9 @@ class TableMatch(_Strict):
     full_name: int = Field(20, ge=1)
     partial_name: int = Field(5, ge=0)
     column: int = Field(3, ge=0)
+    # Per word of a multi-word name, alias, term or domain alias typed
+    # side by side in the question. 0 turns the bonus off.
+    adjacent_phrase: int = Field(10, ge=0)
 
     @model_validator(mode="after")
     def _order(self):

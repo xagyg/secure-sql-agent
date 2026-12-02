@@ -36,6 +36,17 @@ PARTIAL_NAME_MATCH = _POINTS.partial_name  # per name part, when only SOME parts
 COLUMN_MATCH = _POINTS.column              # per matching column-name word
 ALIAS_MATCH = FULL_NAME_MATCH  # an alias (or label) counts as naming the table in full
 TERM_MATCH = FULL_NAME_MATCH   # a business term ("shipped late") points at its table
+ADJACENT_PHRASE = _POINTS.adjacent_phrase  # per word, when a phrase of two or more
+                                           # words is typed side by side, in order
+                                           # ("invoice match", not "match ... invoice")
+
+# Words that never decide whether a phrase names something ("bill of
+# materials", "terms and conditions"). They don't count towards a
+# phrase's length either.
+NAMING_FILLER = frozenset({
+    "a", "an", "the", "of", "and", "or", "for", "to", "in", "on", "at",
+    "by", "with", "from", "per",
+})
 
 
 def words(text):
@@ -100,6 +111,48 @@ def phrase_matches(phrase, terms):
     """
     parts = phrase_parts(phrase)
     return bool(parts) and all(terms & forms for forms in parts)
+
+
+def typed_in_full(phrase, question):
+    """
+    True if the question has the phrase's words in order, side by side:
+    "stock_move" and "stock moves" for stock_move, "sales orders" for
+    "sales order". Plurals count (tokenize()'s singulars).
+    """
+    wanted = [w for w in re.split(r"[_\s]+", phrase.lower()) if w]
+    if not wanted:
+        return False
+    said = [tokenize(w) | {w} for w in words(question.replace("_", " "))]
+    return any(
+        all(wanted[i] in said[start + i] for i in range(len(wanted)))
+        for start in range(len(said) - len(wanted) + 1)
+    )
+
+
+def adjacent_phrase_points(phrases, question):
+    """
+    The bonus for writing a multi-word name as a phrase: ADJACENT_PHRASE
+    per word of the longest of `phrases` that has two or more words
+    (filler words such as "of" not counted) and is typed in full, side
+    by side and in order, in the question. 0 when none is, or when there
+    is no question.
+
+    The scores in name_score() and DomainResolver only check that each
+    word is somewhere in the question, so "invoice match" and "match the
+    customer to the invoice" score the same. This bonus makes the phrase
+    typed together count for more.
+    """
+    if not question or not ADJACENT_PHRASE:
+        return 0
+    longest = 0
+    for phrase in phrases:
+        size = len([
+            w for w in re.split(r"[_\s]+", phrase.lower())
+            if w and w not in NAMING_FILLER
+        ])
+        if size > max(longest, 1) and typed_in_full(phrase, question):
+            longest = size
+    return longest * ADJACENT_PHRASE
 
 
 def names_column(text, column):
