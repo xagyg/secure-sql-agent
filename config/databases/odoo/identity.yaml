@@ -21,13 +21,13 @@ sql_examples:
   - question: which customers haven't ordered in the last 3 months?
     note: >-
       a customer can be a person or a company: use the customer term
-      (a top-level partner, not one of our companies), never is_company;
-      orders may be addressed to a contact person, so match on
-      commercial_partner_id
+      (a top-level partner, not an employee, not one of our companies),
+      never is_company; orders may be addressed to a contact person, so
+      match on commercial_partner_id
     sql: >-
       SELECT c.name AS customer
       FROM res_partner c
-      WHERE c.commercial_partner_id = c.id AND c.active
+      WHERE c.commercial_partner_id = c.id AND c.active AND COALESCE(c.employee, FALSE) = FALSE
         AND NOT EXISTS (SELECT 1 FROM res_company rc WHERE rc.partner_id = c.id)
         AND NOT EXISTS (SELECT 1 FROM sale_order so
                         JOIN res_partner op ON op.id = so.partner_id
@@ -42,13 +42,27 @@ sql_examples:
     sql: >-
       SELECT c.name AS customer
       FROM res_partner c
-      WHERE c.commercial_partner_id = c.id AND c.active
+      WHERE c.commercial_partner_id = c.id AND c.active AND COALESCE(c.employee, FALSE) = FALSE
         AND NOT EXISTS (SELECT 1 FROM res_company rc WHERE rc.partner_id = c.id)
         AND COALESCE(c.phone, '') = ''
         AND NOT EXISTS (SELECT 1 FROM res_partner ct
                         WHERE ct.parent_id = c.id AND ct.active
                           AND COALESCE(ct.phone, '') <> '')
       ORDER BY c.name
+  - question: which customers have more than one contact?
+    note: >-
+      "multiple" / "more than one" means a count above 1, not EXISTS;
+      contacts are partners whose parent_id is the customer
+    sql: >-
+      SELECT c.name AS customer, COUNT(*) AS contacts
+      FROM res_partner c
+      JOIN res_partner ct ON ct.parent_id = c.id AND ct.active
+      WHERE c.commercial_partner_id = c.id AND c.active
+        AND COALESCE(c.employee, FALSE) = FALSE
+        AND NOT EXISTS (SELECT 1 FROM res_company rc WHERE rc.partner_id = c.id)
+      GROUP BY c.id, c.name
+      HAVING COUNT(*) > 1
+      ORDER BY contacts DESC
   - question: what products do we sell?
     note: product names are JSONB, keyed by language
     sql: >-

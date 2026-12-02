@@ -100,7 +100,8 @@ class ExistsPredicates(unittest.TestCase):
 
 
 ODOO_TABLES = {
-    "public.res_partner": ["id", "name", "commercial_partner_id", "is_company", "customer_rank", "active"],
+    "public.res_partner": ["id", "name", "commercial_partner_id", "is_company", "customer_rank", "active",
+                           "employee"],
     "public.res_company": ["id", "partner_id"],
     "public.sale_order": ["id", "partner_id", "state"],
     "public.purchase_order": ["id", "partner_id", "state"],
@@ -144,6 +145,17 @@ class ShippedOdooTerms(unittest.TestCase):
         self.assertIn("res_partner.active", term["definition"])
         for required in ("sale_order", "customer_rank", "account_move"):
             self.assertNotIn(required, term["definition"])
+
+    def test_customer_excludes_employees_null_safe(self):
+        # res_partner.employee is NULL (not false) on most partners, so
+        # "NOT employee" would drop them all. The definition is shown to
+        # the model as sqlglot renders it, and must still read null-safe.
+        catalog = odoo_catalog()
+        term = next(t for t in catalog.tables["public.res_partner"]["terms"]
+                    if t["name"] == "customer")
+        self.assertIn("COALESCE(res_partner.employee, FALSE) = FALSE",
+                      term["definition"])
+        self.assertNotIn("NOT res_partner.employee", term["definition"])
 
     def test_role_without_purchasing_gets_no_vendor_term(self):
         catalog = odoo_catalog(hide={"purchase_order"})
