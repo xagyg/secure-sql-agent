@@ -141,6 +141,26 @@ sql_examples:
         AND m.payment_state IN ('not_paid', 'partial')
         AND m.invoice_date_due < CURRENT_DATE
       ORDER BY m.invoice_date_due
+  - question: what is our total accounts receivable?
+    note: >-
+      amount_residual is always positive: subtract customer credit notes
+      (out_refund) from invoices; due or not - no due-date filter
+    sql: >-
+      SELECT SUM(CASE WHEN move_type = 'out_refund' THEN -amount_residual
+                      ELSE amount_residual END) AS accounts_receivable
+      FROM account_move
+      WHERE state = 'posted' AND move_type IN ('out_invoice', 'out_refund')
+        AND payment_state IN ('not_paid', 'partial')
+  - question: what is our total accounts payable?
+    note: >-
+      amount_residual is always positive: subtract vendor credit notes
+      (in_refund) from bills; due or not - no due-date filter
+    sql: >-
+      SELECT SUM(CASE WHEN move_type = 'in_refund' THEN -amount_residual
+                      ELSE amount_residual END) AS accounts_payable
+      FROM account_move
+      WHERE state = 'posted' AND move_type IN ('in_invoice', 'in_refund')
+        AND payment_state IN ('not_paid', 'partial')
   - question: how much stock do we have of each product?
     note: only internal locations hold our own stock
     sql: >-

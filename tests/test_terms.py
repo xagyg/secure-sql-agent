@@ -265,7 +265,7 @@ class ShippedTermsInTableBlocks(unittest.TestCase):
     def test_every_shipped_model_loads_its_terms(self):
         # A leftover top-level terms: section would stop the load.
         for database, count in (("northwind", 2), ("northwind_mssql", 2),
-                                ("adventureworks", 16), ("odoo", 24)):
+                                ("adventureworks", 16), ("odoo", 26)):
             with self.subTest(database=database):
                 semantic = load_semantic_model(CONFIG / database / "semantic")
                 self.assertEqual(len(semantic.terms), count)

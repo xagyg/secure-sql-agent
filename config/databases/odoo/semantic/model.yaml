@@ -784,11 +784,31 @@ tables:
 
       unpaid:
         predicate: state = 'posted' AND payment_state IN ('not_paid', 'partial')
-        aliases: [outstanding, open_invoice, receivable, payable]
+        aliases: [outstanding, open_invoice]
         description: >-
           posted and not fully paid - covers invoices AND bills, so also
-          filter move_type: out_invoice for customers / receivable,
-          in_invoice for vendors / payable
+          filter move_type: out_invoice for customers, in_invoice for
+          vendors (or use accounts_receivable / accounts_payable)
+
+      accounts_receivable:
+        predicate: >-
+          state = 'posted' AND move_type IN ('out_invoice', 'out_refund')
+          AND payment_state IN ('not_paid', 'partial')
+        aliases: [receivable, receivables, debtors, owed_to_us, ar]
+        description: >-
+          what customers still owe us, due or not. Total = SUM(amount_residual)
+          of the out_invoice rows minus SUM(amount_residual) of the out_refund
+          rows, as a positive amount. No due-date filter - that is overdue
+
+      accounts_payable:
+        predicate: >-
+          state = 'posted' AND move_type IN ('in_invoice', 'in_refund')
+          AND payment_state IN ('not_paid', 'partial')
+        aliases: [payable, payables, creditors, owed_by_us, ap]
+        description: >-
+          what we still owe vendors, due or not. Total = SUM(amount_residual)
+          of the in_invoice rows minus SUM(amount_residual) of the in_refund
+          rows, as a positive amount. No due-date filter - that is overdue
 
   account_move_line:
     label: journal item
