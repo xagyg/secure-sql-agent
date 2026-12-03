@@ -156,6 +156,8 @@ WITHHELD_LABEL = "fields withheld"
 # sql_policy reason codes -> rule codes.
 _CODE_RULES = {
     "unparseable": "unparseable",
+    # A reference the query doesn't define: a mistake, not a block.
+    "unresolved_reference": "unparseable",
     "table_not_authorised": "restricted_data",
     "column_not_authorised": "restricted_data",
     "read_only": "read_only",

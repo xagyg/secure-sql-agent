@@ -16,6 +16,7 @@ from functools import lru_cache
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.optimizer.scope import Scope, ScopeType, traverse_scope
 from sqlglot.transforms import eliminate_qualify
 
 from sqlagent.controls.security_utils import (
@@ -25,7 +26,7 @@ from sqlagent.controls.security_utils import (
     ident,
     is_authorized_table,
 )
-from sqlagent.execution.engines import active_dialect
+from sqlagent.execution.engines import active_dialect, active_engine
 from sqlagent.settings import get_settings
 
 
@@ -49,6 +50,11 @@ SINGLE_STATEMENT = "single_statement"
 READ_ONLY = "read_only"
 TABLE_NOT_AUTHORISED = "table_not_authorised"
 COLUMN_NOT_AUTHORISED = "column_not_authorised"
+# A reference the query itself doesn't define: an alias that isn't in
+# FROM / JOIN, a column a subquery or WITH query doesn't output, a WITH
+# query named like a table. A mistake in the SQL, not a security decision:
+# it gets one rewrite, and is reported as an error if that fails too.
+UNRESOLVED = "unresolved_reference"
 POLICY = "policy"
 
 
@@ -243,17 +249,209 @@ def is_safe_sql(sql):
 
 
 # ---------------------------------------------------------------------------
+# Query scopes: what each name in the query refers to
+# ---------------------------------------------------------------------------
+# A query can read four kinds of row source: a real table or view, a
+# subquery in FROM / JOIN (a derived table), a WITH query (CTE), and
+# anything else (a table function, VALUES). sqlglot's scope analysis
+# says which one every name refers to, at every level of nesting, by the
+# same rules the database uses: a WITH query is visible inside the query
+# that defines it (and to later WITH queries), and an unqualified name
+# that matches a visible WITH query means that WITH query, not a table.
+#
+# That is what lets derived tables and WITH queries be checked rather
+# than rejected. Each one is a SELECT of its own, so its columns are
+# checked against ITS sources like any other SELECT; a reference to one
+# from outside (d.total) only has to be one of the columns it outputs.
+# A restricted column can't be laundered through one - renamed
+# (SELECT c.fax AS f ...) or wrapped (SELECT * FROM (SELECT ...)) -
+# because it is checked where it is read from the real table, and a *
+# is expanded innermost first, to authorised columns only.
+
+
+class _QueryScopes:
+    """
+    The scopes of a parsed query (sqlglot traverse_scope: innermost
+    first), and which exp.Table nodes are references to a WITH query
+    rather than to a real table. Raises if the query can't be analysed;
+    callers fail closed.
+    """
+
+    def __init__(self, tree):
+        self.scopes = traverse_scope(tree)
+        self._by_node = {id(scope.expression): scope for scope in self.scopes}
+        self.cte_refs = set()
+        for scope in self.scopes:
+            for table in scope.tables:
+                source = self.source_in(scope, table.alias_or_name)
+                if (isinstance(source, Scope) and source.is_cte
+                        and not table.db and not table.catalog
+                        and isinstance(table.this, exp.Identifier)
+                        and (_cte_name(source) or "").lower() == table.name.lower()):
+                    self.cte_refs.add(id(table))
+
+    def scope_of(self, node):
+        """The innermost scope whose SELECT (or UNION) contains `node`."""
+        while node is not None:
+            scope = self._by_node.get(id(node))
+            if scope is not None:
+                return scope
+            node = node.parent
+        return None
+
+    @staticmethod
+    def source_in(scope, name):
+        """What `name` refers to in this scope alone: an exp.Table, a
+        Scope (derived table, WITH query, table function), or None."""
+        wanted = (name or "").lower()
+        return next((source for key, source in scope.sources.items()
+                     if key.lower() == wanted), None)
+
+    def lookup(self, scope, name):
+        """What `name` refers to from `scope`, looking outwards through
+        the enclosing queries (a correlated subquery sees the outer
+        query's tables). None when nothing in the query defines it."""
+        while scope is not None:
+            source = self.source_in(scope, name)
+            if source is not None:
+                return source
+            scope = scope.parent
+        return None
+
+    def visible_sources(self, scope):
+        """Every source name visible from `scope` -> its source."""
+        found = {}
+        while scope is not None:
+            for key, source in scope.sources.items():
+                found.setdefault(key.lower(), source)
+            scope = scope.parent
+        return found
+
+
+def query_scopes(tree):
+    """The _QueryScopes of a parsed query, or None when it can't be
+    analysed. For diagnostics, which skip what they can't resolve; the
+    policy itself fails closed instead."""
+    try:
+        return _QueryScopes(tree)
+    except Exception:
+        return None
+
+
+def _holder(scope):
+    """The node that names a scope's query: the exp.CTE or exp.Subquery
+    around it. (For a recursive WITH query's reference to itself, sqlglot's
+    scope is the first branch of the UNION, so UNIONs are stepped over.)"""
+    node = scope.expression.parent
+    while isinstance(node, exp.Union):
+        node = node.parent
+    return node
+
+
+def _cte_name(scope):
+    """The name a WITH query is defined under."""
+    node = _holder(scope)
+    return node.alias if isinstance(node, exp.CTE) else None
+
+
+def _first_select(expression):
+    """The SELECT whose list names a query's output columns (the first
+    branch of a UNION)."""
+    while isinstance(expression, exp.Union):
+        expression = expression.this
+    return expression if isinstance(expression, exp.Select) else None
+
+
+def output_columns(scope):
+    """
+    The column names a derived table or WITH query outputs, as written,
+    in order: its column list when it has one (WITH x(a, b) AS ...,
+    (...) AS d(a, b)), otherwise its SELECT list (the first branch of a
+    UNION). None when they can't be known: a * still to be expanded, or
+    a source that isn't a query (a table function, VALUES).
+    """
+    if scope.is_udtf:
+        return None
+    holder = _holder(scope)
+    alias = holder.args.get("alias") if isinstance(holder, (exp.Subquery, exp.CTE)) else None
+    if alias is not None and alias.columns:
+        return [column.name for column in alias.columns]
+    select = _first_select(scope.expression)
+    if select is None:
+        return None
+    names = []
+    for projection in select.expressions:
+        if isinstance(projection, exp.Star) or (
+                isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star)):
+            return None
+        names.append(projection.alias_or_name)
+    return names
+
+
+def _check_duplicate_aliases(scopes):
+    """
+    The same name for two sources in one FROM / JOIN list (JOIN
+    sales.salesperson sp ... JOIN person.stateprovince sp): the database
+    refuses it, and which table each sp.x meant can't be known, so it is
+    sent back for a rewrite rather than to the database.
+    """
+    for scope in scopes.scopes:
+        select = scope.expression
+        if not isinstance(select, exp.Select):
+            continue
+        from_clause = select.args.get("from_") or select.args.get("from")
+        nodes = [from_clause.this] if from_clause else []
+        nodes += [join.this for join in select.args.get("joins") or []]
+        seen = set()
+        for node in nodes:
+            name = (node.alias_or_name or "").lower()
+            if not name:
+                continue
+            if name in seen:
+                return Reason(
+                    f"The name '{node.alias_or_name}' is used for two tables in "
+                    "the same FROM / JOIN; give each its own alias.", UNRESOLVED)
+            seen.add(name)
+    return None
+
+
+def _check_cte_names(tree, security, catalog):
+    """
+    A WITH query may not share its name with a table the role can see.
+    The database would read the WITH query, but the name invites mistakes
+    (by the model, or by a later check that reads the name as the table),
+    so it is sent back for a rewrite. Only the role's own tables are
+    compared, so the answer never says whether a hidden table exists.
+    """
+    visible = {name.split(".")[-1].lower() for name in security.tables}
+    if catalog is not None:
+        visible |= {name.split(".")[-1].lower() for name in catalog.tables}
+    for cte in tree.find_all(exp.CTE):
+        name = (cte.alias or "").lower()
+        if name in visible:
+            return Reason(
+                f"WITH query '{cte.alias}' has the same name as a table; "
+                "give it a name of its own.", UNRESOLVED)
+    return None
+
+
+# ---------------------------------------------------------------------------
 # SQL authorisation
 # ---------------------------------------------------------------------------
 
-def build_table_alias_map(tree, security):
+def build_table_alias_map(tree, security, cte_refs=()):
     """
     Build a case-insensitive mapping of SQL table names and aliases
-    to authorised physical table names.
+    to authorised physical table names. References to WITH queries
+    (cte_refs: ids of their exp.Table nodes, see _QueryScopes) are not
+    tables and are skipped; every other table must be authorised.
     """
     table_aliases = {}
 
     for table in tree.find_all(exp.Table):
+        if id(table) in cte_refs:
+            continue
+
         schema_name = table.db
         table_name = table.name
 
@@ -274,9 +472,13 @@ def build_table_alias_map(tree, security):
     return table_aliases, None
 
 
-def _is_real_column(name, table_aliases, catalog):
+def _is_real_column(name, table_aliases, catalog, derived_outputs=()):
     """True when `name` is a column of one of the referenced tables in the
-    role's catalog. None for the catalog means unknown (False)."""
+    role's catalog, or an output of a derived table / WITH query in
+    view. None for the catalog means unknown (False) for real tables."""
+    wanted = name.lower()
+    if any(o.lower() == wanted for o in derived_outputs):
+        return True
     if catalog is None:
         return False
     return any(
@@ -285,18 +487,40 @@ def _is_real_column(name, table_aliases, catalog):
     )
 
 
-def validate_columns(tree, table_aliases, security, catalog=None):
+def validate_columns(tree, table_aliases, security, catalog=None,
+                     scopes=None, strict=True):
     """
-    Validate every explicitly referenced column against the
-    SecurityContext.
+    Validate every column reference against the SecurityContext.
 
-    Unqualified columns are checked conservatively against every
-    referenced table that has a matching denied column. `catalog` (the
-    role's SchemaCatalog), when given, tells a real column apart from a
-    whole-row reference that happens to share its name.
+    A qualified column (c.phone) is resolved to what its qualifier means
+    where it is written (see _QueryScopes):
+      - a real table: the column must not be denied on that table;
+      - a derived table or WITH query: it must be one of the columns that
+        query outputs - its own columns are checked where it reads them;
+      - nothing: the query doesn't define the qualifier (UNRESOLVED).
+    With strict=False, a reference to a derived table whose * hasn't been
+    expanded yet passes; prepare_sql() checks the final text strictly.
+
+    Unqualified columns are checked conservatively against every real
+    table the query reads that has a matching denied column. `catalog`
+    (the role's SchemaCatalog), when given, tells a real column apart
+    from a whole-row reference that happens to share its name.
     """
+    if scopes is None:
+        try:
+            scopes = _QueryScopes(tree)
+        except Exception as ex:
+            return False, Reason(f"The query's structure could not be analysed: {ex}")
+
     for column in tree.find_all(exp.Column):
         column_name = column.name
+        scope = scopes.scope_of(column)
+        visible = scopes.visible_sources(scope) if scope is not None else {}
+        derived_outputs = [
+            name for source in visible.values()
+            if isinstance(source, Scope)
+            for name in (output_columns(source) or [])
+        ]
 
         # Whole-row references return every column of a table as a single
         # value, bypassing per-column checks and the result policy (which
@@ -306,9 +530,11 @@ def validate_columns(tree, table_aliases, security, catalog=None):
         #     SELECT (e).home_phone FROM employees e
         # PostgreSQL resolves a bare name as a column first, so a name that
         # is also a column of a referenced table (customers.region beside
-        # the region table) is a column, not a whole row.
-        if (not column.table and column_name.lower() in table_aliases
-                and not _is_real_column(column_name, table_aliases, catalog)):
+        # the region table) is a column, not a whole row. A derived table
+        # or WITH query is treated the same way.
+        if (not column.table
+                and (column_name.lower() in table_aliases or column_name.lower() in visible)
+                and not _is_real_column(column_name, table_aliases, catalog, derived_outputs)):
             return False, Reason("Whole-row table references are not permitted.")
 
         if isinstance(column.this, exp.Star) and column.find_ancestor(exp.Func):
@@ -319,13 +545,41 @@ def validate_columns(tree, table_aliases, security, catalog=None):
 
         table_reference = column.table
 
-        if table_reference and table_reference.lower() not in table_aliases:
-            return False, Reason(
-                f"Unable to determine table for "
-                f"column '{table_reference}.{column_name}'."
-            )
+        if table_reference:
+            source = scopes.lookup(scope, table_reference) if scope is not None else None
 
-        denied_table = _table_denying_column(column, table_aliases, security)
+            if isinstance(source, Scope):
+                if source.is_udtf:
+                    # LATERAL, VALUES, a table function: what it reads
+                    # isn't checked here, so it is refused - as a query
+                    # shape to rewrite, not a security block.
+                    return False, Reason(
+                        "Only tables, views, subqueries and WITH queries can be "
+                        f"read ('{table_reference}' is none of these; LATERAL and "
+                        "VALUES aren't supported).", UNRESOLVED)
+                if isinstance(column.this, exp.Star):
+                    continue          # d.* - expanded from output_columns()
+                outputs = output_columns(source)
+                if outputs is None:
+                    if strict:
+                        return False, Reason(
+                            f"The columns of '{table_reference}' can't be determined; "
+                            "list them in its SELECT.", UNRESOLVED)
+                    continue
+                if not contains_case_insensitive(outputs, column_name):
+                    return False, Reason(
+                        f"'{table_reference}' has no column '{column_name}' "
+                        f"(it has: {', '.join(outputs)}).", UNRESOLVED)
+                continue
+
+            if source is None and table_reference.lower() not in table_aliases:
+                return False, Reason(
+                    f"Unable to determine table for "
+                    f"column '{table_reference}.{column_name}': "
+                    f"'{table_reference}' is not a table or alias in the query.",
+                    UNRESOLVED)
+
+        denied_table = _table_denying_column(column, table_aliases, security, scopes, scope)
 
         if denied_table:
             return False, Reason(
@@ -335,7 +589,7 @@ def validate_columns(tree, table_aliases, security, catalog=None):
     return True, None
 
 
-def _table_denying_column(column, table_aliases, security):
+def _table_denying_column(column, table_aliases, security, scopes=None, scope=None):
     """
     The referenced table on which this column is denied, or None.
 
@@ -348,7 +602,12 @@ def _table_denying_column(column, table_aliases, security):
         return None
 
     if column.table:
-        full_table = table_aliases.get(column.table.lower())
+        full_table = None
+        source = scopes.lookup(scope, column.table) if scopes and scope else None
+        if isinstance(source, exp.Table):
+            full_table = full_table_name(source.name, source.db)
+        elif source is None:
+            full_table = table_aliases.get(column.table.lower())
         tables = [full_table] if full_table else []
     else:
         tables = set(table_aliases.values())
@@ -374,6 +633,8 @@ def is_authorized_sql(sql, security, catalog=None):
       - every referenced table must be authorised
       - explicitly referenced restricted columns are denied
       - unqualified restricted columns are denied conservatively
+      - every reference must resolve: a column of a derived table or
+        WITH query must be one it outputs
     """
     try:
         tree = parse_single_sql(sql)
@@ -383,20 +644,32 @@ def is_authorized_sql(sql, security, catalog=None):
     return validate_tree(tree, security, catalog)
 
 
-def validate_tree(tree, security, catalog=None):
+def validate_tree(tree, security, catalog=None, strict=True):
     """
     is_authorized_sql() for an already-parsed statement: structure, then
-    tables, then columns. Returns (allowed, reason).
+    tables, then columns. Returns (allowed, reason). strict: see
+    validate_columns().
     """
     allowed, reason = validate_sql_structure(tree)
     if not allowed:
         return False, reason
 
-    table_aliases, reason = build_table_alias_map(tree, security)
+    try:
+        scopes = _QueryScopes(tree)
+    except Exception as ex:
+        # Fail closed: what a name refers to can't be worked out.
+        return False, Reason(f"The query's structure could not be analysed: {ex}")
+
+    reason = _check_cte_names(tree, security, catalog) or _check_duplicate_aliases(scopes)
     if reason:
         return False, reason
 
-    allowed, reason = validate_columns(tree, table_aliases, security, catalog)
+    table_aliases, reason = build_table_alias_map(tree, security, scopes.cte_refs)
+    if reason:
+        return False, reason
+
+    allowed, reason = validate_columns(tree, table_aliases, security, catalog,
+                                       scopes=scopes, strict=strict)
     if not allowed:
         return False, reason
 
@@ -408,13 +681,14 @@ def validate_tree(tree, security, catalog=None):
 # ---------------------------------------------------------------------------
 
 
-def _select_sources(select):
+def _select_sources(select, scope=None, scopes=None):
     """
     The row sources this SELECT reads directly - its FROM and JOINs, in
-    order - as (tables, other). tables: {"full_table", "reference"} for
-    each plain table. other: the references of anything else (a derived
-    table, a function such as generate_series()), whose columns can't be
-    looked up in the catalog.
+    order - as (sources, other). sources: {"reference", "columns"} for
+    each source whose columns are known: a real table ("full_table") or
+    a derived table / WITH query ("outputs", its output_columns()).
+    other: the references of anything else (a table function, a derived
+    table whose columns can't be known), which a * can't expand.
 
     Tables inside subqueries (WHERE EXISTS (...), a scalar subquery, a
     derived table's own FROM) are not this SELECT's sources: a * here
@@ -423,17 +697,26 @@ def _select_sources(select):
     from_clause = select.args.get("from_") or select.args.get("from")
     nodes = [from_clause.this] if from_clause else []
     nodes += [join.this for join in select.args.get("joins") or []]
+    cte_refs = scopes.cte_refs if scopes is not None else set()
 
-    tables, other = [], []
+    sources, other = [], []
     for node in nodes:
-        if isinstance(node, exp.Table) and isinstance(node.this, exp.Identifier):
-            tables.append({
+        if (isinstance(node, exp.Table) and isinstance(node.this, exp.Identifier)
+                and id(node) not in cte_refs):
+            sources.append({
                 "full_table": full_table_name(node.name, node.db),
                 "reference": node.alias or node.name,
             })
+            continue
+        reference = node.alias_or_name
+        source = scopes.source_in(scope, reference) if scopes and scope and reference else None
+        outputs = output_columns(source) if isinstance(source, Scope) else None
+        if (outputs and all(outputs)
+                and len({o.lower() for o in outputs}) == len(outputs)):
+            sources.append({"outputs": outputs, "reference": reference})
         else:
-            other.append(node.alias_or_name or node.sql())
-    return tables, other
+            other.append(reference or node.sql())
+    return sources, other
 
 
 def _authorised_columns_of(full_table, reference, security, catalog):
@@ -447,26 +730,51 @@ def _authorised_columns_of(full_table, reference, security, catalog):
     ]
 
 
+def _columns_of(source, security, catalog):
+    """The column references a * expands to for one source."""
+    if "full_table" in source:
+        return _authorised_columns_of(source["full_table"], source["reference"],
+                                      security, catalog)
+    # A derived table / WITH query: its outputs, already checked (and its
+    # own * expanded) where it is defined.
+    return [exp.Column(this=ident(name), table=ident(source["reference"]))
+            for name in source["outputs"]]
+
+
+# Scopes whose SELECT list is a result: the query itself, each branch of
+# a UNION, a derived table, a WITH query. A * in a subquery in WHERE or
+# SELECT (EXISTS (SELECT * ...)) is left as written.
+_EXPANDED_SCOPES = (ScopeType.ROOT, ScopeType.UNION, ScopeType.DERIVED_TABLE,
+                    ScopeType.CTE)
+
+
 def rewrite_select_stars_tree(tree, security, catalog):
     """
     Replace SELECT * and SELECT alias.* with the authorised columns, in
-    place; restricted columns are left out. Each branch of a UNION is
-    rewritten the same way.
+    place; restricted columns are left out. Each branch of a UNION, each
+    derived table and each WITH query is rewritten the same way,
+    innermost first, so a * over a derived table or WITH query expands to
+    the (already authorised) columns it outputs.
 
-    Only the tables a SELECT reads directly (FROM and JOINs) are
+    Only the sources a SELECT reads directly (FROM and JOINs) are
     expanded; tables in subqueries are not. Raises ValueError for an
-    alias.* whose table can't be determined, and for a * over a derived
-    table or other non-table source: its columns can't be checked against
-    the catalog, and left unexpanded it could return restricted columns
-    (SELECT * FROM (SELECT * FROM customers) t).
+    alias.* whose source can't be determined, and for a * over a source
+    whose columns can't be known (a table function, VALUES, a subquery
+    with unnamed or repeated columns).
     """
-    for select in _union_selects(tree):
-        if isinstance(select, exp.Select):
-            _rewrite_select_stars(select, security, catalog)
+    try:
+        scopes = _QueryScopes(tree)
+    except Exception as ex:
+        raise ValueError(f"The query's structure could not be analysed: {ex}") from ex
+
+    for scope in scopes.scopes:      # innermost first
+        select = scope.expression
+        if isinstance(select, exp.Select) and scope.scope_type in _EXPANDED_SCOPES:
+            _rewrite_select_stars(select, security, catalog, scope, scopes)
 
 
-def _rewrite_select_stars(select, security, catalog):
-    tables, other_sources = _select_sources(select)
+def _rewrite_select_stars(select, security, catalog, scope=None, scopes=None):
+    sources, other_sources = _select_sources(select, scope, scopes)
     new_expressions = []
 
     for expression in select.expressions:
@@ -478,22 +786,20 @@ def _rewrite_select_stars(select, security, catalog):
                     f"({', '.join(other_sources)}) can't be expanded to "
                     "authorised columns - list the columns instead."
                 )
-            for table_info in tables:
-                new_expressions += _authorised_columns_of(
-                    table_info["full_table"], table_info["reference"],
-                    security, catalog)
+            for source in sources:
+                new_expressions += _columns_of(source, security, catalog)
             continue
 
         # SELECT alias.*
         if isinstance(expression, exp.Column) and isinstance(expression.this, exp.Star):
             reference = expression.table
-            matching_table = next(
-                (t for t in tables if t["reference"].lower() == reference.lower()),
+            matching = next(
+                (s for s in sources if s["reference"].lower() == reference.lower()),
                 None)
-            if matching_table is None:
+            if matching is None:
                 raise ValueError(f"Unable to determine table for '{reference}.*'.")
-            new_expressions += _authorised_columns_of(
-                matching_table["full_table"], reference, security, catalog)
+            source = dict(matching, reference=reference)
+            new_expressions += _columns_of(source, security, catalog)
             continue
 
         new_expressions.append(expression)
@@ -530,9 +836,15 @@ def strip_denied_projection_tree(tree, security):
     if not isinstance(tree, exp.Select):
         return []
 
-    table_aliases, reason = build_table_alias_map(tree, security)
+    try:
+        scopes = _QueryScopes(tree)
+    except Exception:
+        return []        # validation fails closed on the same query
+
+    table_aliases, reason = build_table_alias_map(tree, security, scopes.cte_refs)
     if reason:
         return []
+    scope = scopes.scope_of(tree)
 
     kept = []
     removed = []
@@ -543,7 +855,7 @@ def strip_denied_projection_tree(tree, security):
         if (
             isinstance(target, exp.Column)
             and not isinstance(target.this, exp.Star)
-            and _table_denying_column(target, table_aliases, security)
+            and _table_denying_column(target, table_aliases, security, scopes, scope)
         ):
             removed.append(target.name)
             continue
@@ -594,6 +906,33 @@ def apply_query_limits_tree(tree):
                 limit.set(key, exp.Literal.number(MAX_ROWS))
         except ValueError:
             pass
+
+
+# ---------------------------------------------------------------------------
+# NULLs in a descending sort
+# ---------------------------------------------------------------------------
+# PostgreSQL sorts NULLs first in DESC order, so "customers with the
+# highest lifetime spending" (a LEFT JOIN to orders, SUM per customer)
+# lists the customers with no orders - SUM of nothing is NULL - above
+# every real total, and a "top 10" shows ten NULLs (AdventureWorks Q8,
+# Q108). Nobody asking for the highest means "unknown first", so every
+# DESC sort gets NULLS LAST - in ORDER BY and in window functions
+# (ROW_NUMBER() OVER (ORDER BY ... DESC)) alike. sqlglot can't tell an
+# explicit DESC NULLS FIRST from the default, so a query that writes
+# NULLS FIRST anywhere is left as written.
+
+_NULLS_FIRST = re.compile(r"\bNULLS\s+FIRST\b", re.IGNORECASE)
+
+
+def apply_null_ordering_tree(tree, sql):
+    """Add NULLS LAST to every DESC sort, in place, on an engine that sorts
+    NULLs first in DESC (engine.nulls_first_on_desc). `sql` is the text the
+    tree came from, to see whether it asked for NULLS FIRST itself."""
+    if not getattr(active_engine(), "nulls_first_on_desc", False) or _NULLS_FIRST.search(sql):
+        return
+    for ordered in tree.find_all(exp.Ordered):
+        if ordered.args.get("desc"):
+            ordered.set("nulls_first", False)
 
 
 # ---------------------------------------------------------------------------
@@ -727,7 +1066,7 @@ def prepare_sql(sql, security, catalog):
           -> drop restricted columns from the SELECT list
           -> validate (structure + authorisation)
           -> expand SELECT * to authorised columns, rewrite QUALIFY,
-             add the row limit
+             add the row limit, NULLS LAST on DESC sorts (PostgreSQL)
           -> validate the FINAL TEXT again
 
     The statement is parsed once and every step works on that tree. The
@@ -756,7 +1095,10 @@ def prepare_sql(sql, security, catalog):
     if result.withheld:
         result.sql = result.stripped_sql = tree.sql(dialect=active_dialect())
 
-    allowed, reason = validate_tree(tree, security, catalog)
+    # Not strict yet: a column of a derived table or WITH query that only
+    # its * (expanded next) can supply passes here; the final check below
+    # is strict.
+    allowed, reason = validate_tree(tree, security, catalog, strict=False)
     if not allowed:
         result.failure_reason = reason
         return result
@@ -764,6 +1106,7 @@ def prepare_sql(sql, security, catalog):
     rewrite_select_stars_tree(tree, security, catalog)
     tree = eliminate_qualify_tree(tree)
     apply_query_limits_tree(tree)
+    apply_null_ordering_tree(tree, sql)
     final_sql = tree.sql(dialect=active_dialect())
     if final_sql != result.sql:
         result.sql = final_sql

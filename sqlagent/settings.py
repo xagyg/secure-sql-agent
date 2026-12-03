@@ -225,6 +225,21 @@ class QuerySettings(_Strict):
     # running it; a column that isn't there goes straight to correction
     # (sql_diagnostics.find_unknown_columns).
     check_columns: bool = True
+    # Before a query runs, check each column = column comparison against
+    # the foreign keys: two key columns that hold different kinds of id
+    # (businessentityid = addressid) go to correction, with the columns
+    # that do match (sql_diagnostics.find_mismatched_joins).
+    check_joins: bool = True
+    # SUM / COUNT / AVG over a table joined to two tables with many rows
+    # per row of it (product -> purchase lines and sales lines) repeats
+    # rows and inflates the totals: sent to correction, told to total
+    # each table first (sql_diagnostics.find_fan_out).
+    check_fan_out: bool = True
+    # How many more corrections a correction gets when it fails a check
+    # made before running it (a join on unrelated columns, an alias it
+    # never defined, a column that doesn't exist). Nothing has reached the
+    # database by then. 0 = one correction in all, as before.
+    pre_run_corrections: int = Field(1, ge=0, le=2)
 
 
 # ---------------------------------------------------------------------------

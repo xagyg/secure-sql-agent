@@ -143,6 +143,38 @@ class Hint(unittest.TestCase):
         self.assertNotIn("hr_version", text)
 
 
+class LinkTable(unittest.TestCase):
+    """AdventureWorks Q75: a.businessentityid on person.address. Told only
+    that businessentityid is on person, the correction joined
+    businessentity.businessentityid = address.addressid. The hint now names
+    the table that connects the two."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.catalog = make_catalog()
+
+    def test_table_that_references_this_one(self):
+        # orders has no product_id; order_details references orders and has it.
+        text = missing_column_hint("SELECT o.product_id FROM orders o",
+                                   pg_error("o.product_id"), self.catalog)
+        self.assertIn("orders reaches product_id through public.order_details: "
+                      "JOIN public.order_details ON public.order_details.order_id = "
+                      "o.order_id, then use public.order_details.product_id.", text)
+
+    def test_table_this_one_references(self):
+        # orders references customers, which has company_name.
+        text = missing_column_hint("SELECT o.company_name FROM orders o",
+                                   pg_error("o.company_name"), self.catalog)
+        self.assertIn("orders reaches company_name through public.customers: "
+                      "JOIN public.customers ON public.customers.customer_id = "
+                      "o.customer_id", text)
+
+    def test_no_link_no_line(self):
+        text = missing_column_hint("SELECT r.product_id FROM region r",
+                                   pg_error("r.product_id"), self.catalog)
+        self.assertNotIn("reaches", text)
+
+
 class NotAvailableCorrection(unittest.TestCase):
     """The correction answers DATA_NOT_AVAILABLE: the user is told the data
     isn't available, as when the first attempt says so."""

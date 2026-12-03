@@ -406,9 +406,17 @@ RULES
   about X", "what information do you have about X?"), SELECT * from the
   table that holds it. Restricted columns are removed automatically, so
   never refuse these.
-* No WITH clauses (CTEs) and no subqueries in FROM or JOIN: they are
-  rejected. Use joins, subqueries in WHERE or SELECT, or conditional
-  aggregation (SUM(CASE WHEN ... THEN ... END)).
+* For a question in steps (totals per customer, then rank or compare
+  them), use WITH queries (CTEs) or subqueries in FROM. Name every
+  computed column (SUM(...) AS total), and give each WITH query a name
+  that isn't a table name.
+* Totals from two different detail tables (sales lines and stock, sales
+  and purchases): total each in its own WITH query, then join the
+  totals. Joining both detail tables first repeats rows and inflates
+  every SUM and COUNT.
+* Top N per group ("top 5 in each territory"): ROW_NUMBER() OVER
+  (PARTITION BY the group ORDER BY the measure DESC) in a WITH query,
+  then filter on it. A LIMIT on the whole query only covers one group.
 * {engine} syntax.
 {engine_rules}
 * Show names, not internal IDs. For every column you SELECT that holds
@@ -466,7 +474,8 @@ IMPORTANT:
 * Follow any hint above the TASK; never send back what it says is
   wrong.
 * Use only columns that exist in the schema.
-* No WITH clauses (CTEs) and no subqueries in FROM or JOIN.
+* WITH queries (CTEs) and subqueries in FROM are fine; name every
+  computed column they output.
 * If no column in the schema holds what the question asks for, return
   exactly {DATA_NOT_AVAILABLE_SENTINEL} instead of SQL.
 """
@@ -726,4 +735,4 @@ Rules:
             },
             {"role": "user", "content": prompt},
         ]
-    )
+    )

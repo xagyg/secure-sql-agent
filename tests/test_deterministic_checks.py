@@ -2,7 +2,8 @@
 # Author: Brad Long
 #
 # Tests for two checks the code makes instead of trusting the model:
-#   - a subquery in FROM / JOIN: one rewrite, not a security block
+#   - a subquery in FROM / JOIN or a WITH query: checked and run as is
+#   - a reference the query doesn't define: one rewrite, not a security block
 #   - a question about something the database doesn't record
 #     (semantic model not_recorded): "not available" before any SQL
 # No database or LLM needed.
@@ -18,7 +19,6 @@ from unittest import mock
 from sqlagent import agent
 from sqlagent.adaptive.text_match import tokenize
 from sqlagent.controls.security_context import SecurityContext
-from sqlagent.execution.sql_diagnostics import has_derived_table
 from tests.fixtures import make_catalog
 
 # The shapes of the failing Odoo queries, on Northwind tables.
@@ -31,6 +31,11 @@ DERIVED = (                    # Q19
     "ON cy.customer_id = c.customer_id")
 REWRITTEN = ("SELECT c.company_name, SUM(o.freight) AS total FROM customers c "
              "JOIN orders o ON o.customer_id = c.customer_id GROUP BY c.company_name")
+# AdventureWorks Q97: p is used but never joined.
+UNDEFINED_ALIAS = ("SELECT p.first_name, COUNT(*) FROM employees e "
+                   "JOIN orders o ON o.employee_id = e.employee_id GROUP BY p.first_name")
+DEFINED = ("SELECT e.first_name, COUNT(*) FROM employees e "
+           "JOIN orders o ON o.employee_id = e.employee_id GROUP BY e.first_name")
 
 
 def run(generated, corrections=(), question="customers?"):
@@ -48,25 +53,41 @@ def run(generated, corrections=(), question="customers?"):
 
 class SubqueryInFrom(unittest.TestCase):
 
-    def test_detected(self):
-        self.assertTrue(has_derived_table(DERIVED))
-        self.assertTrue(has_derived_table(
-            "WITH x AS (SELECT 1 AS a) SELECT a FROM x"))
-        self.assertFalse(has_derived_table(FINE))
-        self.assertFalse(has_derived_table(
-            "SELECT o.order_id FROM orders o WHERE o.freight > (SELECT AVG(freight) FROM orders)"))
+    def test_derived_table_runs_as_written(self):
+        result, _, correct, execute, _ = run(DERIVED)
+        correct.assert_not_called()
+        execute.assert_called_once()
+        self.assertIn("JOIN (SELECT", execute.call_args[0][0])
+        self.assertFalse(result["blocked"])
 
-    def test_rewritten_once_not_blocked(self):
-        result, _, correct, execute, out = run(DERIVED, [REWRITTEN])
-        self.assertIn("SUBQUERY IN FROM NOT ALLOWED", correct.call_args[0][4])
-        self.assertIn("without subqueries in FROM", out)
+    def test_with_query_runs_as_written(self):
+        result, _, correct, execute, _ = run(
+            "WITH t AS (SELECT customer_id, SUM(freight) AS total FROM orders "
+            "GROUP BY customer_id) SELECT c.company_name, t.total FROM customers c "
+            "JOIN t ON t.customer_id = c.customer_id")
+        correct.assert_not_called()
         execute.assert_called_once()
         self.assertFalse(result["blocked"])
 
-    def test_second_failure_stops(self):
-        result, _, correct, execute, _ = run(DERIVED, [DERIVED + " WHERE 1 = 1"])
+
+class UndefinedReference(unittest.TestCase):
+
+    def test_rewritten_once_not_blocked(self):
+        result, _, correct, execute, out = run(UNDEFINED_ALIAS, [DEFINED])
+        self.assertIn("QUERY REFERENCE NOT DEFINED", correct.call_args[0][4])
+        self.assertIn("'p' is not a table or alias", correct.call_args[0][4])
+        self.assertIn("fix the query's references", out)
+        self.assertNotIn("[security]", out)
+        execute.assert_called_once()
+        self.assertFalse(result["blocked"])
+
+    def test_second_failure_is_an_error_not_a_block(self):
+        result, _, correct, execute, _ = run(UNDEFINED_ALIAS,
+                                             [UNDEFINED_ALIAS + " ORDER BY 2"])
         self.assertEqual(correct.call_count, 1)
         execute.assert_not_called()
+        self.assertFalse(result["blocked"])
+        self.assertEqual(result["reason"], "error")
 
 
 class NotRecorded(unittest.TestCase):

@@ -42,7 +42,9 @@ class TrimmedRules(unittest.TestCase):
         text = system_prompt()
         self.assertNotIn("Only SELECT queries", text)
         self.assertNotIn("home phone", text)
-        self.assertIn("no subqueries in FROM or JOIN", text)
+        self.assertNotIn("no subqueries in FROM or JOIN", text)
+        self.assertIn("WITH queries (CTEs)", text)
+        self.assertIn("PARTITION BY", text)
         self.assertIn("Reply with the SQL only", text)
 
     def test_unclear_example_names_the_active_database(self):

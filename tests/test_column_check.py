@@ -131,17 +131,22 @@ class Hint(unittest.TestCase):
 
 class AgentFlow(unittest.TestCase):
 
-    def run_agent(self, generated, corrected, check=True):
+    def run_agent(self, generated, corrected, check=True, again=1):
         catalog = odoo_catalog()
         security = mock.MagicMock(row_filters={}, denied_columns={},
                                   tables=set(catalog.tables), roles={"hr"})
         settings = mock.MagicMock()
         settings.query.check_columns = check
+        settings.query.check_joins = True
+        settings.query.check_fan_out = True
+        settings.query.pre_run_corrections = again
         with mock.patch.object(agent, "generate_sql", return_value=generated), \
              mock.patch.object(agent, "get_settings", return_value=settings), \
              mock.patch.object(agent, "_execute", return_value=([{"n": 1}], [])) as execute, \
              mock.patch.object(agent, "diagnose_sql_error", return_value=None), \
-             mock.patch.object(agent, "correct_sql", return_value=corrected) as correct, \
+             mock.patch.object(agent, "correct_sql",
+                               **({"side_effect": corrected} if isinstance(corrected, list)
+                                  else {"return_value": corrected})) as correct, \
              mock.patch.object(agent, "explain_results", return_value="ok"), \
              contextlib.redirect_stdout(io.StringIO()) as out:
             agent.run_agent("contracts ending soon?", catalog, [], security)
@@ -160,9 +165,36 @@ class AgentFlow(unittest.TestCase):
         self.assertIn("contract_date_end", execute.call_args[0][0])
 
     def test_corrected_sql_is_checked_too(self):
-        execute, _, out = self.run_agent(self.BAD, self.BAD.replace("contract_end_date", "end_date"))
+        # With no second correction (pre_run_corrections: 0), as before.
+        execute, _, out = self.run_agent(
+            self.BAD, self.BAD.replace("contract_end_date", "end_date"), again=0)
         execute.assert_not_called()
         self.assertIn("[CORRECTION ERROR] column v.end_date does not exist", out)
+
+    def test_a_correction_that_fails_a_pre_run_check_is_corrected_again(self):
+        # AdventureWorks Q75: the first correction still had a mistake the
+        # pre-run checks catch; the second, with that check's hint, ran.
+        second = self.BAD.replace("contract_end_date", "end_date")
+        execute, correct, out = self.run_agent(self.BAD, [second, self.GOOD])
+        self.assertIn("correcting it again", out)
+        self.assertEqual(correct.call_count, 2)
+        self.assertIn("v.end_date", correct.call_args_list[1][0][2])
+        execute.assert_called_once()
+        self.assertIn("contract_date_end", execute.call_args[0][0])
+
+    def test_the_same_correction_twice_stops(self):
+        second = self.BAD.replace("contract_end_date", "end_date")
+        execute, correct, out = self.run_agent(self.BAD, second)
+        execute.assert_not_called()
+        self.assertEqual(correct.call_count, 2)
+        self.assertIn("Correction produced the same SQL", out)
+
+    def test_only_one_extra_correction(self):
+        wrong = [self.BAD.replace("contract_end_date", name) for name in ("end_a", "end_b")]
+        execute, correct, out = self.run_agent(self.BAD, wrong + [self.GOOD])
+        execute.assert_not_called()
+        self.assertEqual(correct.call_count, 2)
+        self.assertIn("[CORRECTION ERROR] column v.end_b does not exist", out)
 
     def test_good_sql_runs_without_correction(self):
         execute, correct, _ = self.run_agent(self.GOOD, self.GOOD)

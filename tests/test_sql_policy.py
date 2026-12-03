@@ -114,7 +114,7 @@ class PrepareSql(unittest.TestCase):
                          "ORDER BY p.supplier_id, 1 DESC LIMIT 10 OFFSET 5")
         self.assertIn(", p.supplier_id AS _o1 FROM products AS p) AS _t", p.sql)
         self.assertTrue(p.sql.endswith(
-            "ORDER BY _o1, product_name DESC LIMIT 10 OFFSET 5"))
+            "ORDER BY _o1, product_name DESC NULLS LAST LIMIT 10 OFFSET 5"))
 
     def test_qualify_distinct_keeps_unselected_order_inside(self):
         p = self.prepare("SELECT DISTINCT p.product_name FROM products p QUALIFY "
@@ -221,6 +221,47 @@ class RowLimit(unittest.TestCase):
         self.assertIn(f"FETCH NEXT {MAX_ROWS} ROWS ONLY", fetch)
 
 
+class NullsLast(unittest.TestCase):
+    """PostgreSQL sorts NULLs first in DESC order, so "highest spending"
+    listed the customers with no orders first (AdventureWorks Q8, Q108)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.catalog = make_catalog()
+        cls.security = SecurityContext(user_id="test", roles={"demo"},
+                                       tables=set(cls.catalog.tables))
+
+    def prepare(self, sql):
+        return prepare_sql(sql, self.security, self.catalog)
+
+    def test_desc_gets_nulls_last(self):
+        p = self.prepare("WITH t AS (SELECT c.company_name, SUM(o.freight) AS total "
+                         "FROM customers c LEFT JOIN orders o ON o.customer_id = c.customer_id "
+                         "GROUP BY c.company_name) SELECT company_name, total FROM t "
+                         "ORDER BY total DESC LIMIT 10")
+        self.assertIsNone(p.failure_reason)
+        self.assertIn("ORDER BY total DESC NULLS LAST LIMIT 10", p.sql)
+
+    def test_window_desc_gets_nulls_last(self):
+        p = self.prepare("SELECT product_name, ROW_NUMBER() OVER (ORDER BY unit_price DESC) "
+                         "AS rn FROM products")
+        self.assertIn("ORDER BY unit_price DESC NULLS LAST)", p.sql)
+
+    def test_ascending_is_unchanged(self):
+        p = self.prepare("SELECT product_name FROM products ORDER BY unit_price")
+        self.assertNotIn("NULLS", p.sql)
+
+    def test_explicit_nulls_first_is_kept(self):
+        p = self.prepare("SELECT product_name FROM products ORDER BY unit_price DESC NULLS FIRST")
+        self.assertNotIn("NULLS LAST", p.sql)
+
+    def test_engine_without_the_problem_is_unchanged(self):
+        with mock.patch.object(sql_policy, "active_engine",
+                               return_value=mock.Mock(nulls_first_on_desc=False)):
+            p = self.prepare("SELECT product_name FROM products ORDER BY unit_price DESC")
+        self.assertNotIn("NULLS", p.sql)
+
+
 class SelectStarSources(unittest.TestCase):
     """SELECT * expands to the columns of the tables the SELECT reads
     directly (FROM and JOINs), never those of tables in its subqueries."""
@@ -273,13 +314,21 @@ class SelectStarSources(unittest.TestCase):
         self.assertIn("c.company_name", p.sql)
         self.assertNotIn("o.order_id", p.sql)
 
-    def test_star_over_a_derived_table_is_refused(self):
-        # Left unexpanded, this would return the restricted columns.
-        for sql in ("SELECT * FROM (SELECT * FROM customers) t",
-                    "SELECT * FROM (SELECT company_name FROM customers) t"):
-            with self.subTest(sql=sql), \
-                    self.assertRaisesRegex(ValueError, "subquery or derived table"):
-                self.prepare(sql)
+    def test_star_over_a_derived_table_is_expanded(self):
+        # Innermost first: the derived table's own * becomes its authorised
+        # columns, and the outer * becomes those (never the restricted ones).
+        p = self.prepare("SELECT * FROM (SELECT * FROM customers) t")
+        self.assertIsNone(p.failure_reason)
+        self.assertIn("t.company_name", self.select_list(p.sql))
+        for restricted in ("fax", "address", "phone"):
+            self.assertNotIn(restricted, p.sql)
+        p = self.prepare("SELECT * FROM (SELECT company_name FROM customers) t")
+        self.assertIsNone(p.failure_reason)
+        self.assertTrue(p.sql.startswith("SELECT t.company_name FROM"))
+
+    def test_star_over_a_table_function_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "subquery or derived table"):
+            self.prepare("SELECT * FROM (VALUES (1, 2)) AS v(a, b)")
 
     def test_alias_star_for_a_subquery_table_is_refused(self):
         with self.assertRaisesRegex(ValueError, "Unable to determine table for 'o.\\*'"):

@@ -35,3 +35,25 @@ max_scope_values: 1000
 # trip. Only tables in the catalog are checked; anything else is left to
 # the database.
 check_columns: true
+
+# Before a query runs, check every join (and any column = column
+# comparison) against the foreign keys. Two key columns that hold
+# different kinds of id - person.businessentityid = address.addressid -
+# would run and pair unrelated rows; the query goes to the correction
+# step instead, told which columns each side does match. Columns that
+# aren't part of a foreign key are left to the database.
+check_joins: true
+
+# A total over a table joined to two tables that each have many rows per
+# row of it (product -> purchase order lines and sales order lines)
+# repeats every row of one for every row of the other, so SUM, COUNT and
+# AVG come out too big. Such a query is sent to the correction step,
+# told to total each table on its own first. MIN, MAX, COUNT(DISTINCT)
+# and a breakdown by one of the two tables are left alone.
+check_fan_out: true
+
+# When a corrected query fails one of the checks above (or uses an alias it
+# never defined), nothing has reached the database yet, so it can be
+# corrected again with that check's hint - this many more times (0-2).
+# A database error after a correction still ends the request.
+pre_run_corrections: 1
