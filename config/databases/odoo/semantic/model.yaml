@@ -413,7 +413,7 @@ tables:
       amount_tax:      {label: tax amount (GST), aliases: [gst, tax]}
       amount_total:    {label: total including taxes (GST-inclusive), aliases: [revenue, sales, sales_value, order_value, gross, inc_gst]}
       amount_unpaid:   {label: amount unpaid, aliases: [balance_owing]}
-      margin:          {aliases: [gross_profit, profit]}
+      margin:          {aliases: [gross_profit, profit], description: "the profit already (ex-GST); margin % = 100 * SUM(margin) / SUM(amount_untaxed)"}
       invoice_status:
         label: invoice status
         description: "to invoice = confirmed, waiting to be invoiced; invoiced = fully invoiced; upselling; no = nothing to invoice. Use this for 'not invoiced' questions, not account_move"
@@ -452,7 +452,9 @@ tables:
       GST, price_total after; line sales and revenue mean price_total. display_type is not null for section and
       note lines, which carry no product - exclude them when summing.
       salesman_id is the order's salesperson, order_partner_id its
-      customer. margin = price_subtotal - purchase_price * quantity.
+      customer. margin = price_subtotal - purchase_price * quantity: it is
+      already the profit. Margin % = 100 * SUM(margin) / SUM(price_subtotal);
+      never subtract margin from price_subtotal (that gives the cost).
     columns:
       product_uom_qty: {label: quantity, aliases: [qty, units, ordered_qty]}
       qty_delivered:   {label: delivered quantity, aliases: [shipped_qty]}
@@ -462,7 +464,7 @@ tables:
       price_subtotal:  {label: subtotal before taxes (ex-GST), aliases: [net, untaxed, ex_gst]}
       price_total:     {label: total including taxes (GST-inclusive), aliases: [line_total, revenue, sales, gross, inc_gst]}
       purchase_price:  {label: cost, aliases: [unit_cost]}
-      margin:          {aliases: [gross_profit, profit]}
+      margin:          {aliases: [gross_profit, profit], description: "the profit already (ex-GST); margin % = 100 * SUM(margin) / SUM(price_subtotal)"}
       salesman_id:     {label: salesperson}
       order_partner_id: {label: customer}
 

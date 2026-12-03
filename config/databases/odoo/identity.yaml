@@ -163,8 +163,10 @@ sql_examples:
       GROUP BY pm.name, pr.name->>'en_US' ORDER BY pm.name, project
   - question: which vendors' products earn us the best margin?
     note: >-
-      use the margin stored on the order line (ex-GST, so compare with
-      price_subtotal); product_supplierinfo has a row per price break, so
+      use the margin stored on the order line - it is already the profit;
+      margin % = 100 * SUM(margin) / SUM(price_subtotal), from totals, not
+      an average of line percentages; product_supplierinfo has a row per
+      price break, so
       take DISTINCT vendor and product first or sales repeat; a product
       with two vendors counts for both
     sql: >-
@@ -179,6 +181,26 @@ sql_examples:
       JOIN res_partner v ON v.id = si.partner_id
       WHERE so.state = 'sale' AND l.display_type IS NULL
       GROUP BY v.name ORDER BY margin DESC
+  - question: which suppliers have the longest average delivery times?
+    note: >-
+      purchase_order has no order_line_id and stock_move no date_done: go
+      purchase_order -> purchase_order_line (order_id) -> stock_move
+      (purchase_line_id) -> stock_picking (picking_id), and count each
+      done receipt once; delivery time = date_done - date_approve, in days
+    sql: >-
+      SELECT v.name AS supplier, COUNT(*) AS receipts,
+             ROUND(AVG(EXTRACT(EPOCH FROM r.date_done - r.date_approve) / 86400)::numeric, 1)
+               AS avg_delivery_days
+      FROM (SELECT DISTINCT po.id AS po_id, po.partner_id, po.date_approve,
+                   sp.id AS picking_id, sp.date_done
+            FROM purchase_order po
+            JOIN purchase_order_line pol ON pol.order_id = po.id
+            JOIN stock_move sm ON sm.purchase_line_id = pol.id
+            JOIN stock_picking sp ON sp.id = sm.picking_id
+            WHERE po.state = 'purchase' AND sm.state = 'done'
+              AND sp.date_done IS NOT NULL AND po.date_approve IS NOT NULL) r
+      JOIN res_partner v ON v.id = r.partner_id
+      GROUP BY v.name ORDER BY avg_delivery_days DESC
   - question: which customer invoices are overdue?
     sql: >-
       SELECT m.name, p.name AS customer, m.invoice_date_due, m.amount_residual
