@@ -26,7 +26,7 @@ from sqlagent.controls.security_utils import (
     ident,
     is_authorized_table,
 )
-from sqlagent.execution.engines import active_dialect
+from sqlagent.execution.engines import active_dialect, active_engine
 from sqlagent.settings import get_settings
 
 
@@ -388,6 +388,33 @@ def output_columns(scope):
     return names
 
 
+def _check_duplicate_aliases(scopes):
+    """
+    The same name for two sources in one FROM / JOIN list (JOIN
+    sales.salesperson sp ... JOIN person.stateprovince sp): the database
+    refuses it, and which table each sp.x meant can't be known, so it is
+    sent back for a rewrite rather than to the database.
+    """
+    for scope in scopes.scopes:
+        select = scope.expression
+        if not isinstance(select, exp.Select):
+            continue
+        from_clause = select.args.get("from_") or select.args.get("from")
+        nodes = [from_clause.this] if from_clause else []
+        nodes += [join.this for join in select.args.get("joins") or []]
+        seen = set()
+        for node in nodes:
+            name = (node.alias_or_name or "").lower()
+            if not name:
+                continue
+            if name in seen:
+                return Reason(
+                    f"The name '{node.alias_or_name}' is used for two tables in "
+                    "the same FROM / JOIN; give each its own alias.", UNRESOLVED)
+            seen.add(name)
+    return None
+
+
 def _check_cte_names(tree, security, catalog):
     """
     A WITH query may not share its name with a table the role can see.
@@ -633,7 +660,7 @@ def validate_tree(tree, security, catalog=None, strict=True):
         # Fail closed: what a name refers to can't be worked out.
         return False, Reason(f"The query's structure could not be analysed: {ex}")
 
-    reason = _check_cte_names(tree, security, catalog)
+    reason = _check_cte_names(tree, security, catalog) or _check_duplicate_aliases(scopes)
     if reason:
         return False, reason
 
@@ -882,6 +909,33 @@ def apply_query_limits_tree(tree):
 
 
 # ---------------------------------------------------------------------------
+# NULLs in a descending sort
+# ---------------------------------------------------------------------------
+# PostgreSQL sorts NULLs first in DESC order, so "customers with the
+# highest lifetime spending" (a LEFT JOIN to orders, SUM per customer)
+# lists the customers with no orders - SUM of nothing is NULL - above
+# every real total, and a "top 10" shows ten NULLs (AdventureWorks Q8,
+# Q108). Nobody asking for the highest means "unknown first", so every
+# DESC sort gets NULLS LAST - in ORDER BY and in window functions
+# (ROW_NUMBER() OVER (ORDER BY ... DESC)) alike. sqlglot can't tell an
+# explicit DESC NULLS FIRST from the default, so a query that writes
+# NULLS FIRST anywhere is left as written.
+
+_NULLS_FIRST = re.compile(r"\bNULLS\s+FIRST\b", re.IGNORECASE)
+
+
+def apply_null_ordering_tree(tree, sql):
+    """Add NULLS LAST to every DESC sort, in place, on an engine that sorts
+    NULLs first in DESC (engine.nulls_first_on_desc). `sql` is the text the
+    tree came from, to see whether it asked for NULLS FIRST itself."""
+    if not getattr(active_engine(), "nulls_first_on_desc", False) or _NULLS_FIRST.search(sql):
+        return
+    for ordered in tree.find_all(exp.Ordered):
+        if ordered.args.get("desc"):
+            ordered.set("nulls_first", False)
+
+
+# ---------------------------------------------------------------------------
 # QUALIFY
 # ---------------------------------------------------------------------------
 # The model sometimes writes QUALIFY (Snowflake / BigQuery: filter on a
@@ -1012,7 +1066,7 @@ def prepare_sql(sql, security, catalog):
           -> drop restricted columns from the SELECT list
           -> validate (structure + authorisation)
           -> expand SELECT * to authorised columns, rewrite QUALIFY,
-             add the row limit
+             add the row limit, NULLS LAST on DESC sorts (PostgreSQL)
           -> validate the FINAL TEXT again
 
     The statement is parsed once and every step works on that tree. The
@@ -1052,6 +1106,7 @@ def prepare_sql(sql, security, catalog):
     rewrite_select_stars_tree(tree, security, catalog)
     tree = eliminate_qualify_tree(tree)
     apply_query_limits_tree(tree)
+    apply_null_ordering_tree(tree, sql)
     final_sql = tree.sql(dialect=active_dialect())
     if final_sql != result.sql:
         result.sql = final_sql

@@ -91,6 +91,7 @@ class PostgresEngine(Engine):
     default_schema = "public"
     default_port = 5432
     driver_module = "psycopg2"
+    nulls_first_on_desc = True
     prompt_rules = """\
 * Table and column names are lowercase/snake_case unless the schema
   above shows otherwise — do not invent camelCase names.

@@ -75,6 +75,14 @@ class Finding(unittest.TestCase):
     def test_unparseable(self):
         self.assertEqual(self.pairs("SELECT FROM WHERE"), [])
 
+    def test_hint_names_the_column_to_use_instead(self):
+        # AdventureWorks Q4 / Q75: customer.customerid = bea.businessentityid
+        # needed "use customer.personid or customer.storeid".
+        hint = join_mismatch_hint(find_mismatched_joins(
+            "SELECT c.company_name FROM orders o JOIN customers c ON c.customer_id = o.employee_id",
+            self.catalog))
+        self.assertIn("Use public.orders.customer_id instead of public.orders.employee_id", hint)
+
     def test_hint_names_the_matching_columns(self):
         hint = join_mismatch_hint(find_mismatched_joins(
             "SELECT c.company_name FROM orders o JOIN customers c ON c.customer_id = o.employee_id",

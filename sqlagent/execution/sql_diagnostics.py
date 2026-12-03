@@ -883,12 +883,22 @@ def find_mismatched_joins(sql, catalog):
             return [f"{t}.{c}" for t, c in members[group]
                     if (t.lower(), c.lower()) != (own[0].lower(), own[1].lower())]
 
+        def instead(own, other_group):
+            # Columns of this side's own table that ARE the other side's
+            # kind of id: customer.customerid = bea.businessentityid ->
+            # customer.personid / customer.storeid. The fix the model
+            # needs is usually one of these, not a different table.
+            return [f"{t}.{c}" for t, c in members[other_group]
+                    if t.lower() == own[0].lower() and c.lower() != own[1].lower()]
+
         found.append({
             "text": eq.sql(dialect=active_engine().dialect),
             "left": f"{a[0]}.{a[1]}",
             "right": f"{b[0]}.{b[1]}",
             "left_matches": others(group_a, a),
             "right_matches": others(group_b, b),
+            "left_instead": instead(a, group_b),
+            "right_instead": instead(b, group_a),
         })
     return found
 
@@ -904,6 +914,13 @@ def join_mismatch_hint(found):
         lines.append(f"- {f['text']}: {f['left']} and {f['right']} are different "
                      "kinds of id, so this pairs rows that have nothing to do with "
                      "each other.")
+        for own, other, columns in ((f["left"], f["right"], f.get("left_instead")),
+                                    (f["right"], f["left"], f.get("right_instead"))):
+            if columns:
+                lines.append(f"  Use {' or '.join(columns)} instead of {own}: "
+                             f"that is the same kind of id as {other}. (A column "
+                             "that can be empty covers only some rows - join "
+                             "each one that applies.)")
         for side, matches in ((f["left"], f["left_matches"]),
                               (f["right"], f["right_matches"])):
             if matches:

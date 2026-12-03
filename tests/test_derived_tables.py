@@ -222,6 +222,16 @@ class Blocked(_Base):
                          sql_policy.UNRESOLVED)
         self.assertIn("'t' has no column 'freight'", p.failure_reason)
 
+    def test_same_alias_twice_in_one_from(self):
+        # AdventureWorks Q97's correction: sp for salesperson and stateprovince.
+        p = self.blocked("SELECT o.order_id FROM orders o JOIN employees e "
+                         "ON e.employee_id = o.employee_id JOIN customers e "
+                         "ON e.customer_id = o.customer_id", sql_policy.UNRESOLVED)
+        self.assertIn("'e' is used for two tables", p.failure_reason)
+        # The same alias in different subqueries is fine.
+        self.ok("SELECT o.order_id FROM orders o WHERE EXISTS "
+                "(SELECT 1 FROM orders o WHERE o.freight > 10)")
+
     def test_recursive_with_query_column_list(self):
         self.ok("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) "
                 "SELECT r.n FROM r")

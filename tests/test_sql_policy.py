@@ -114,7 +114,7 @@ class PrepareSql(unittest.TestCase):
                          "ORDER BY p.supplier_id, 1 DESC LIMIT 10 OFFSET 5")
         self.assertIn(", p.supplier_id AS _o1 FROM products AS p) AS _t", p.sql)
         self.assertTrue(p.sql.endswith(
-            "ORDER BY _o1, product_name DESC LIMIT 10 OFFSET 5"))
+            "ORDER BY _o1, product_name DESC NULLS LAST LIMIT 10 OFFSET 5"))
 
     def test_qualify_distinct_keeps_unselected_order_inside(self):
         p = self.prepare("SELECT DISTINCT p.product_name FROM products p QUALIFY "
@@ -219,6 +219,47 @@ class RowLimit(unittest.TestCase):
         fetch = self.limited(f"SELECT a FROM t ORDER BY a OFFSET 0 ROWS "
                              f"FETCH NEXT {MAX_ROWS * 10} ROWS ONLY", "tsql")
         self.assertIn(f"FETCH NEXT {MAX_ROWS} ROWS ONLY", fetch)
+
+
+class NullsLast(unittest.TestCase):
+    """PostgreSQL sorts NULLs first in DESC order, so "highest spending"
+    listed the customers with no orders first (AdventureWorks Q8, Q108)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.catalog = make_catalog()
+        cls.security = SecurityContext(user_id="test", roles={"demo"},
+                                       tables=set(cls.catalog.tables))
+
+    def prepare(self, sql):
+        return prepare_sql(sql, self.security, self.catalog)
+
+    def test_desc_gets_nulls_last(self):
+        p = self.prepare("WITH t AS (SELECT c.company_name, SUM(o.freight) AS total "
+                         "FROM customers c LEFT JOIN orders o ON o.customer_id = c.customer_id "
+                         "GROUP BY c.company_name) SELECT company_name, total FROM t "
+                         "ORDER BY total DESC LIMIT 10")
+        self.assertIsNone(p.failure_reason)
+        self.assertIn("ORDER BY total DESC NULLS LAST LIMIT 10", p.sql)
+
+    def test_window_desc_gets_nulls_last(self):
+        p = self.prepare("SELECT product_name, ROW_NUMBER() OVER (ORDER BY unit_price DESC) "
+                         "AS rn FROM products")
+        self.assertIn("ORDER BY unit_price DESC NULLS LAST)", p.sql)
+
+    def test_ascending_is_unchanged(self):
+        p = self.prepare("SELECT product_name FROM products ORDER BY unit_price")
+        self.assertNotIn("NULLS", p.sql)
+
+    def test_explicit_nulls_first_is_kept(self):
+        p = self.prepare("SELECT product_name FROM products ORDER BY unit_price DESC NULLS FIRST")
+        self.assertNotIn("NULLS LAST", p.sql)
+
+    def test_engine_without_the_problem_is_unchanged(self):
+        with mock.patch.object(sql_policy, "active_engine",
+                               return_value=mock.Mock(nulls_first_on_desc=False)):
+            p = self.prepare("SELECT product_name FROM products ORDER BY unit_price DESC")
+        self.assertNotIn("NULLS", p.sql)
 
 
 class SelectStarSources(unittest.TestCase):

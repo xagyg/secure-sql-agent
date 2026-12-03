@@ -199,7 +199,10 @@ def _error(message, sql=None):
 
 def _validation_failure(reason, sql):
     """Build the result dict for a prepare_sql() failure."""
-    logger.info(f"\n[security] {reason}")
+    # A mistake in the SQL is logged as [sql], a policy decision as
+    # [security], so the log doesn't blame security for a typo.
+    tag = "sql" if (_is_unparseable(reason) or _is_unresolved(reason)) else "security"
+    logger.info(f"\n[{tag}] {reason}")
 
     rule = block_rule(reason)
 
@@ -248,7 +251,7 @@ def _prepare_sql(sql, security, catalog, table_retry=False):
             logger.info(f"\n[security] {reason}")
             retry = _Retry("table", reason)
         elif table_retry and _is_unparseable(reason):
-            logger.info(f"\n[security] {reason}")
+            logger.info(f"\n[sql] {reason}")
             retry = _Retry("parse", reason)
         elif table_retry and _is_unresolved(reason):
             # An alias the query never defines (p.firstname with no

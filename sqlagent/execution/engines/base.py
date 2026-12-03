@@ -59,6 +59,11 @@ class Engine:
     # case and quoting, and anything else the model gets wrong for this
     # product. One "* ..." bullet per rule.
     prompt_rules = ""
+    # True when the database puts NULLs FIRST in a DESC sort (PostgreSQL).
+    # "Highest spending" then lists the customers with no orders - SUM()
+    # of nothing is NULL - above every real value, so sql_policy adds
+    # NULLS LAST to such sorts. SQL Server already sorts NULLs last in DESC.
+    nulls_first_on_desc = False
 
     def quote_name(self, name):
         """One identifier as the model should write it (default: as is)."""
