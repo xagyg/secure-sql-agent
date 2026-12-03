@@ -306,9 +306,11 @@ tables:
     aliases: [item, goods, sku, service, catalogue, catalog, merchandise]
     description: >-
       The product as sold: name, category, sale price and type. name is
-      JSONB - use name->>'en_US'. Variants (sizes, colours) are
-      product_product rows pointing here through product_tmpl_id. The cost
-      is on the variant (product_product.standard_price).
+      JSONB - use name->>'en_US'. Its vendors are product_supplierinfo rows
+      (product_supplierinfo.product_tmpl_id = product_template.id, vendor =
+      partner_id); there is no seller_ids column. Variants (sizes, colours)
+      are product_product rows pointing here through product_tmpl_id. The
+      cost is on the variant (product_product.standard_price).
     columns:
       name: {label: product name, description: "JSONB by language: use name->>'en_US' (e.g. name->>'en_US' ILIKE '%chair%'), never name = 'text'"}
       list_price:  {label: sales price, aliases: [price, sell_price, retail_price]}
@@ -532,9 +534,12 @@ tables:
     label: purchase order
     aliases: [po, rfq, request_for_quotation, procurement_order]
     description: >-
-      RFQs and purchase orders. state: draft = RFQ, sent = RFQ sent,
-      to approve, purchase = confirmed PO, cancel. locked = true once
-      closed. Spend questions count state = 'purchase'. receipt_status:
+      RFQs and purchase orders. Its lines are purchase_order_line
+      (order_id = purchase_order.id); there is no order_line_id. Delivery
+      time per vendor: stock_move.date - date_approve for done moves
+      (stock_move.purchase_line_id = purchase_order_line.id). state: draft = RFQ, sent = RFQ sent, to approve, purchase =
+      confirmed PO, cancel. locked = true once closed. Spend questions
+      count state = 'purchase'. receipt_status:
       pending, partial, full. Spend, purchases and purchase value mean
       amount_total (GST-inclusive) unless the question says ex-GST, net,
       untaxed or before tax: then amount_untaxed. There is no
@@ -914,7 +919,7 @@ tables:
       Personal and contract details (country_id, sex, marital, children,
       private address, contract dates) are on hr_version too.
     columns:
-      parent_id:  {label: manager, aliases: [supervisor, reports_to, boss]}
+      parent_id:  {label: manager, aliases: [supervisor, reports_to, boss], description: "the manager's hr_employee.id - for the name JOIN hr_employee m ON m.id = e.parent_id"}
       coach_id:   {label: coach, aliases: [mentor]}
       work_email: {label: work email, aliases: [email, company_email, work_email_address]}
       work_phone: {label: work phone, aliases: [phone, extension]}
@@ -1060,7 +1065,11 @@ tables:
   project_project:
     label: project
     aliases: [job, engagement]
-    description: name is JSONB (name->>'en_US'). user_id is the project manager.
+    description: >-
+      name is JSONB (name->>'en_US'). user_id is the project manager, a
+      res_users id: the name is on res_partner (JOIN res_users u ON u.id =
+      project_project.user_id JOIN res_partner ON res_partner.id =
+      u.partner_id).
     columns:
       name: {description: "JSONB by language: use name->>'en_US' (e.g. name->>'en_US' ILIKE '%chair%'), never name = 'text'"}
       label_tasks: {description: "JSONB by language: use label_tasks->>'en_US', never label_tasks = 'text'"}
