@@ -40,6 +40,7 @@ import sqlglot
 from sqlglot import exp
 
 from sqlagent.controls.security_utils import full_table_name, ident
+from sqlagent.controls.sql_policy import parse_statements
 
 
 # Alias of the table inside each filtered wrapper, and prefix of the
@@ -219,10 +220,10 @@ def apply_row_scope(sql, row_filters, dialect):
     if not row_filters:
         return sql
     try:
-        statements = sqlglot.parse(sql, read=dialect)
+        statements = parse_statements(sql, dialect)
     except Exception as ex:
         raise RowScopeError(f"query could not be parsed for row scope: {ex}") from ex
-    if len(statements) != 1 or statements[0] is None:
+    if len(statements) != 1:
         raise RowScopeError("row scope needs exactly one statement")
     tree = statements[0]
 
