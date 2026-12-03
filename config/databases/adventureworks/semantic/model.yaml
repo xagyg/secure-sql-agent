@@ -217,6 +217,15 @@ tables:
         aliases: [salaried_staff, exempt]
         description: salaried rather than hourly
 
+      manager:
+        predicate: >-
+          EXISTS (SELECT 1 FROM humanresources.employee s
+                  WHERE s.organizationnode <> '/'
+                    AND regexp_replace(s.organizationnode, '[^/]+/$', '')
+                        = employee.organizationnode)
+        aliases: [managers, supervisor, people_manager, has_reports]
+        description: someone reports to them (the CEO included)
+
   humanresources.department:
     label: department
     aliases: [dept, team, business_unit]
@@ -310,6 +319,20 @@ tables:
         column: makeflag
         aliases: [made_in_house, make_item, built_in_house]
         description: made by AdventureWorks rather than bought in
+
+      sold:
+        predicate: >-
+          EXISTS (SELECT 1 FROM sales.salesorderdetail sod
+                  WHERE sod.productid = product.productid)
+        aliases: [has_sales, ordered_product]
+        description: has at least one sales order line
+
+      never_sold:
+        predicate: >-
+          NOT EXISTS (SELECT 1 FROM sales.salesorderdetail sod
+                      WHERE sod.productid = product.productid)
+        aliases: [unsold, no_sales, not_sold]
+        description: no sales order line at all
 
   production.productcategory:
     label: product category

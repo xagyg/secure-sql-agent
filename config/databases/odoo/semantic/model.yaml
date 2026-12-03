@@ -583,6 +583,18 @@ tables:
         aliases: [awaiting_receipt, outstanding_po, on_order]
         description: confirmed but not fully received
 
+      received_late:
+        predicate: >-
+          state = 'purchase'
+          AND EXISTS (SELECT 1 FROM purchase_order_line pol
+                      JOIN stock_move sm ON sm.purchase_line_id = pol.id
+                      JOIN stock_picking sp ON sp.id = sm.picking_id
+                      WHERE pol.order_id = purchase_order.id
+                        AND sp.state = 'done'
+                        AND sp.date_done > purchase_order.date_planned)
+        aliases: [late_receipt, delivered_late, arrived_late, late_po]
+        description: a receipt was done after the expected arrival (date_planned)
+
   purchase_order_line:
     label: purchase order line
     aliases: [po_line, purchase_line]
@@ -934,6 +946,13 @@ tables:
         column: active
         aliases: [active_employee, current_staff]
         description: not archived
+
+      manager:
+        predicate: >-
+          EXISTS (SELECT 1 FROM hr_employee s
+                  WHERE s.parent_id = hr_employee.id AND s.active)
+        aliases: [managers, supervisor, people_manager, has_reports]
+        description: a current employee has them as manager (parent_id)
 
   hr_version:
     label: employment record
