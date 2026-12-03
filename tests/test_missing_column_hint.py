@@ -195,6 +195,19 @@ class LinkTable(unittest.TestCase):
                       "e.territory_id", text)
         self.assertNotIn("create_uid", text)
 
+    def test_the_link_the_table_note_names_comes_first(self):
+        # Odoo Q65 / Q73: res_users' note says to join res_partner, but
+        # res_company and gamification_karma_rank were listed before it.
+        catalog = make_catalog()
+        catalog.tables["public.orders"]["description"] = (
+            "The ship-to details are on the shipper: join shippers ON "
+            "shippers.shipper_id = orders.ship_via.")
+        text = missing_column_hint("SELECT o.company_name FROM orders o",
+                                   pg_error("o.company_name"), catalog)
+        links = [line for line in text.splitlines() if " reaches " in line]
+        self.assertIn("through public.shippers", links[0])
+        self.assertTrue(any("through public.customers" in line for line in links))
+
 
 class NotAvailableCorrection(unittest.TestCase):
     """The correction answers DATA_NOT_AVAILABLE: the user is told the data

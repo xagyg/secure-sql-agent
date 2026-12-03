@@ -464,7 +464,18 @@ def _link_table_lines(catalog, by_reference, column_name, qualifier):
                 f"- {table['name']} reaches {column_name} through {from_table}: "
                 f"JOIN {from_table} ON {from_table}.{from_column} = "
                 f"{qualifier}.{to_column}, then use {from_table}.{column_name}.")
-    return list(dict.fromkeys(outgoing + incoming))[:LINK_TABLE_SUGGESTIONS]
+    # A link the table's own note names comes first: res_users says "join
+    # res_partner ON res_partner.id = res_users.partner_id", and Odoo Q65
+    # and Q73 gave up on the name when res_partner was listed third.
+    note = (table.get("description") or "").lower()
+
+    def named_in_note(line):
+        linked = line.split(" through ", 1)[1].split(":", 1)[0]
+        return re.search(rf"\b{re.escape(linked.split('.')[-1].lower())}\b", note) is not None
+
+    ordered = list(dict.fromkeys(outgoing + incoming))
+    ordered.sort(key=lambda line: not named_in_note(line))
+    return ordered[:LINK_TABLE_SUGGESTIONS]
 
 
 def _missing_column_lines(tree, by_reference, column_name, qualifier, noted):

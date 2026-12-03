@@ -415,6 +415,48 @@ def _check_duplicate_aliases(scopes):
     return None
 
 
+def _check_join_order(scopes):
+    """
+    An ON clause that uses an alias joined further down the same FROM /
+    JOIN list (JOIN stock_move sm ON sm.purchase_line_id = pol.id JOIN
+    purchase_order_line pol ...): the database refuses it ("missing
+    FROM-clause entry"), so it is sent back for a rewrite instead - before
+    the database, where an error would end the request. An alias of an
+    enclosing query is fine (a correlated subquery).
+    """
+    for scope in scopes.scopes:
+        select = scope.expression
+        if not isinstance(select, exp.Select):
+            continue
+        from_clause = select.args.get("from_") or select.args.get("from")
+        joins = select.args.get("joins") or []
+        nodes = ([from_clause.this] if from_clause else []) + [j.this for j in joins]
+        names = [(node.alias_or_name or "").lower() for node in nodes]
+        offset = len(nodes) - len(joins)
+        for index, join in enumerate(joins):
+            on = join.args.get("on")
+            if on is None:
+                continue
+            later = dict(zip(names[offset + index + 1:], nodes[offset + index + 1:]))
+            for column in on.find_all(exp.Column):
+                qualifier = (column.table or "").lower()
+                if qualifier not in later or scopes.scope_of(column) is not scope:
+                    continue
+                return Reason(
+                    f"'{column.table}' is used in the ON of JOIN "
+                    f"{_join_label(join.this)} before it is joined (JOIN "
+                    f"{_join_label(later[qualifier])} comes later); put that JOIN "
+                    "above the one that uses it.", UNRESOLVED)
+    return None
+
+
+def _join_label(node):
+    """stock_move sm for a table with an alias, else the name or alias."""
+    if isinstance(node, exp.Table) and node.alias:
+        return f"{node.name} {node.alias}"
+    return node.alias_or_name
+
+
 def _check_cte_names(tree, security, catalog):
     """
     A WITH query may not share its name with a table the role can see.
@@ -660,7 +702,9 @@ def validate_tree(tree, security, catalog=None, strict=True):
         # Fail closed: what a name refers to can't be worked out.
         return False, Reason(f"The query's structure could not be analysed: {ex}")
 
-    reason = _check_cte_names(tree, security, catalog) or _check_duplicate_aliases(scopes)
+    reason = (_check_cte_names(tree, security, catalog)
+              or _check_duplicate_aliases(scopes)
+              or _check_join_order(scopes))
     if reason:
         return False, reason
 
