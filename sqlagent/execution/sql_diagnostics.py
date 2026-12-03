@@ -389,6 +389,7 @@ def missing_column_hint(sql, error_text, catalog, unknown=None):
     for column_name, qualifier in wanted[:MISSING_COLUMN_DETAILED]:
         lines += _missing_column_lines(tree, by_reference, column_name,
                                        qualifier, noted)
+        lines += _link_table_lines(catalog, by_reference, column_name, qualifier)
     if len(lines) == 1:
         return ""
     rest = wanted[MISSING_COLUMN_DETAILED:]
@@ -402,6 +403,59 @@ def missing_column_hint(sql, error_text, catalog, unknown=None):
         "be recorded: return DATA_NOT_AVAILABLE rather than invent a column.",
     ]
     return "\n".join(lines) + "\n"
+
+
+# Most "connects through" suggestions per missing column.
+LINK_TABLE_SUGGESTIONS = 3
+
+
+def _link_table_lines(catalog, by_reference, column_name, qualifier):
+    """
+    How the table the SQL looked in (its qualifier) reaches a column it
+    doesn't have, through a relationship: a table that references it and
+    has the column (a.businessentityid -> person.businessentityaddress has
+    addressid and businessentityid), or a table it references that has
+    the column. AdventureWorks Q75: told only that businessentityid is on
+    person, the correction joined businessentity.businessentityid =
+    address.addressid. Only the role's own relationships are used (the
+    catalog's are filtered), so nothing hidden is named.
+    """
+    if not qualifier:
+        return []
+    table = by_reference.get(qualifier.lower())
+    if table is None:
+        return []
+    own = f"{table['schema']}.{table['name']}".lower()
+    wanted = column_name.lower()
+
+    def has(full_name):
+        entry = catalog.tables.get(full_name)
+        return entry is not None and any(
+            c["name"].lower() == wanted for c in entry["columns"])
+
+    lines = []
+    for r in getattr(catalog, "foreign_keys", None) or []:
+        if len(r["from_columns"]) != 1:
+            continue
+        from_table, to_table = r["from_table"], r["to_table"]
+        from_column, to_column = r["from_columns"][0], r["to_columns"][0]
+        if to_table.lower() == own and from_table.lower() != own and has(from_table):
+            # A table that references this one and has the column.
+            line = (f"- {table['name']} reaches {column_name} through {from_table}: "
+                    f"JOIN {from_table} ON {from_table}.{from_column} = "
+                    f"{qualifier}.{to_column}, then use {from_table}.{column_name}.")
+        elif from_table.lower() == own and to_table.lower() != own and has(to_table):
+            # A table this one references, which has the column.
+            line = (f"- {table['name']} reaches {column_name} through {to_table}: "
+                    f"JOIN {to_table} ON {to_table}.{to_column} = "
+                    f"{qualifier}.{from_column}, then use {to_table}.{column_name}.")
+        else:
+            continue
+        if line not in lines:
+            lines.append(line)
+        if len(lines) >= LINK_TABLE_SUGGESTIONS:
+            break
+    return lines
 
 
 def _missing_column_lines(tree, by_reference, column_name, qualifier, noted):

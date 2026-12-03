@@ -859,8 +859,58 @@ def _execute_with_correction(question, schema, sql, generated_sql, withheld,
     except Exception as ex:
         failed = ex
 
-    if isinstance(failed, (UnknownColumnError, PlaceholderError, AmbiguousColumnError,
-                           JoinMismatchError)):
+    tried = {_normalise_sql(generated_sql), _normalise_sql(sql)}
+    again_left = get_settings().query.pre_run_corrections
+    while True:
+        try:
+            return _correct_once(question, schema, sql, generated_sql, failed,
+                                 withheld, security, catalog, tried,
+                                 last_round=again_left <= 0)
+        except _CorrectAgain as again:
+            # The correction failed a check made before running it (a
+            # join on unrelated columns, an alias it never defined, ...):
+            # nothing reached the database, so it gets one more go, from
+            # the corrected SQL and with that check's hint.
+            again_left -= 1
+            sql, failed, withheld = again.sql, again.failed, again.withheld
+            logger.info("\n[agent] The correction failed a pre-run check; "
+                        "correcting it again.")
+
+
+# Failures found before a query reaches the database. A correction that
+# fails one of these can be corrected again (query.pre_run_corrections):
+# it costs a model call, not a database round trip, and the hint says
+# exactly what to fix. A database error after a correction still ends it.
+_PRE_RUN_ERRORS = (UnknownColumnError, PlaceholderError, AmbiguousColumnError,
+                   JoinMismatchError)
+
+
+class _QueryMistake(Exception):
+    """A corrected query that validation stopped as a mistake in the SQL
+    (sql_policy.UNRESOLVED / UNPARSEABLE): `reason` is the Reason."""
+
+    def __init__(self, reason):
+        super().__init__(str(reason))
+        self.reason = reason
+
+
+class _CorrectAgain(Exception):
+    """A correction failed a pre-run check and may be corrected again."""
+
+    def __init__(self, sql, failed, withheld):
+        super().__init__(str(failed))
+        self.sql, self.failed, self.withheld = sql, failed, withheld
+
+
+def _correct_once(question, schema, sql, generated_sql, failed, withheld,
+                  security, catalog, tried, last_round):
+    """
+    One correction of `sql`, which failed with `failed`: ask the model,
+    check the answer like any query, run it. Returns (sql, rows,
+    withheld). Raises _CorrectAgain when the correction fails a pre-run
+    check and this isn't the last round; _Finished otherwise.
+    """
+    if isinstance(failed, _PRE_RUN_ERRORS + (_QueryMistake,)):
         logger.info("[agent] Not run: correcting it first.")
     else:
         logger.warning(f"\n[SQL ERROR] {failed}")
@@ -894,27 +944,39 @@ def _execute_with_correction(question, schema, sql, generated_sql, withheld,
         if classify_model_output(corrected_sql) == "not_available":
             raise _Finished(_not_available(question, security, sql, corrected=True))
 
-        # Compare with what the model first wrote as well as the prepared
-        # SQL: that has the row limit (and maybe rewrites) added, so it
-        # alone never matches and the failing query would run again.
-        if _normalise_sql(corrected_sql) in {
-            _normalise_sql(generated_sql), _normalise_sql(sql)
-        }:
+        # Compare with every query tried so far - what the model first
+        # wrote as well as the prepared SQL: that has the row limit (and
+        # maybe rewrites) added, so it alone never matches and the failing
+        # query would run again.
+        if _normalise_sql(corrected_sql) in tried:
             logger.info("\n[agent] Correction produced the same SQL. Stopping.")
             raise _Finished(_error("I wasn't able to correct that query.", sql))
+        tried.add(_normalise_sql(corrected_sql))
 
-        # Re-run ALL the checks on the corrected SQL
-        corrected_sql, corrected_withheld, _ = _prepare_sql(
-            corrected_sql, security, catalog)
+        # Re-run ALL the checks on the corrected SQL. A mistake in the SQL
+        # (an alias it never defined, the same alias twice) can be corrected
+        # again; anything else - a restricted table or column - ends it.
+        prepared, corrected_withheld, retry = _prepare_sql(
+            corrected_sql, security, catalog, table_retry=not last_round)
+        if retry is not None:
+            if retry.kind == "table":
+                raise _Finished(_validation_failure(retry.reason, corrected_sql))
+            raise _CorrectAgain(corrected_sql, _QueryMistake(retry.reason), withheld)
+        corrected_sql = prepared
         withheld = withheld + corrected_withheld
 
         logger.info("\n[agent] Executing corrected SQL...")
 
-        _check_before_running(corrected_sql, catalog)
+        try:
+            _check_before_running(corrected_sql, catalog)
+        except _PRE_RUN_ERRORS as ex:
+            if last_round:
+                raise
+            raise _CorrectAgain(corrected_sql, ex, withheld) from ex
         results, removed = _execute(corrected_sql, security)
         return corrected_sql, results, withheld + removed
 
-    except _Finished:
+    except (_Finished, _CorrectAgain):
         raise
     except RowScopeError as ex:
         logger.info(f"\n[security] Row scope could not be applied: {ex}")
@@ -937,6 +999,8 @@ def _correction_hint(sql, ex, security, catalog):
         logger.info("\n[sql] Unqualified column hint for the correction:")
         logger.info(hint.rstrip())
         return hint
+    if isinstance(ex, _QueryMistake):
+        return unresolved_hint(ex.reason)
     if isinstance(ex, JoinMismatchError):
         hint = join_mismatch_hint(ex.found)
         logger.info("\n[sql] Join hint for the correction:")

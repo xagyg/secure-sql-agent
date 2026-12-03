@@ -107,7 +107,9 @@ class InTheAgent(unittest.TestCase):
         security = SecurityContext(user_id="sam", roles={"sales"},
                                    tables=set(catalog.tables))
         with mock.patch.object(agent, "generate_sql", return_value=generated), \
-             mock.patch.object(agent, "correct_sql", return_value=corrected) as correct, \
+             mock.patch.object(agent, "correct_sql",
+                               **({"side_effect": corrected} if isinstance(corrected, list)
+                                  else {"return_value": corrected})) as correct, \
              mock.patch.object(agent, "_execute", return_value=([{"n": 1}], [])) as execute, \
              mock.patch.object(agent, "explain_results", return_value="ok"), \
              contextlib.redirect_stdout(io.StringIO()) as out:
@@ -123,12 +125,24 @@ class InTheAgent(unittest.TestCase):
         self.assertFalse(result["blocked"])
 
     def test_a_correction_that_joins_unrelated_columns_is_not_run(self):
-        # The Q73 shape: the correction itself introduces the bad join.
+        # The Q73 shape: the correction itself introduces the bad join -
+        # and keeps sending it back.
         result, correct, execute, out = self.run_agent(
             "SELECT c.company_name FROM orders o JOIN customers c ON c.custid = o.customer_id",
             BAD)
         execute.assert_not_called()
         self.assertEqual(result["reason"], "error")
+
+    def test_a_bad_join_in_a_correction_gets_one_more_correction(self):
+        # AdventureWorks Q75: the first correction fixed the missing column
+        # with an unrelated join; the second, with the join hint, ran.
+        result, correct, execute, out = self.run_agent(
+            "SELECT c.company_name FROM orders o JOIN customers c ON c.custid = o.customer_id",
+            [BAD, GOOD])
+        self.assertIn("JOIN ON UNRELATED COLUMNS", correct.call_args_list[1][0][4])
+        execute.assert_called_once()
+        self.assertIn("o.customer_id", execute.call_args[0][0])
+        self.assertFalse(result["blocked"])
 
     def test_switched_off(self):
         with mock.patch.object(agent.get_settings().query, "check_joins", False):

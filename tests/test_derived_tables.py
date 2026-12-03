@@ -232,6 +232,25 @@ class Blocked(_Base):
         self.ok("SELECT o.order_id FROM orders o WHERE EXISTS "
                 "(SELECT 1 FROM orders o WHERE o.freight > 10)")
 
+    def test_undefined_alias_in_a_correction_gets_one_more_correction(self):
+        # AdventureWorks Q67: the correction used an alias (e) it never defined.
+        import contextlib, io
+        from unittest import mock
+        from sqlagent import agent
+        bad_join = ("SELECT c.company_name FROM orders o "
+                    "JOIN customers c ON c.custid = o.customer_id")
+        undefined = "SELECT e.company_name FROM customers c"
+        good = "SELECT c.company_name FROM customers c"
+        with mock.patch.object(agent, "generate_sql", return_value=bad_join), \
+             mock.patch.object(agent, "correct_sql", side_effect=[undefined, good]) as correct, \
+             mock.patch.object(agent, "_execute", return_value=([{"n": 1}], [])) as execute, \
+             mock.patch.object(agent, "explain_results", return_value="ok"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = agent.run_agent("customers?", self.catalog, [], self.security)
+        self.assertIn("QUERY REFERENCE NOT DEFINED", correct.call_args_list[1][0][4])
+        execute.assert_called_once()
+        self.assertFalse(result["blocked"])
+
     def test_recursive_with_query_column_list(self):
         self.ok("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) "
                 "SELECT r.n FROM r")

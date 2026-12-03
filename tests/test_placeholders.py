@@ -70,7 +70,10 @@ class InTheAgent(unittest.TestCase):
             "SELECT order_id FROM orders WHERE customer_id = %s",
             "SELECT order_id FROM orders WHERE customer_id = ?")
         execute.assert_not_called()
-        self.assertIn("[CORRECTION ERROR]", out)
+        # Corrected once more (a pre-run check failed), then the model sent
+        # the same SQL back.
+        self.assertEqual(correct.call_count, 2)
+        self.assertIn("Correction produced the same SQL", out)
 
 
 if __name__ == "__main__":

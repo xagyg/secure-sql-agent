@@ -43,3 +43,9 @@ check_columns: true
 # step instead, told which columns each side does match. Columns that
 # aren't part of a foreign key are left to the database.
 check_joins: true
+
+# When a corrected query fails one of the checks above (or uses an alias it
+# never defined), nothing has reached the database yet, so it can be
+# corrected again with that check's hint - this many more times (0-2).
+# A database error after a correction still ends the request.
+pre_run_corrections: 1

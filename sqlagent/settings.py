@@ -230,6 +230,11 @@ class QuerySettings(_Strict):
     # (businessentityid = addressid) go to correction, with the columns
     # that do match (sql_diagnostics.find_mismatched_joins).
     check_joins: bool = True
+    # How many more corrections a correction gets when it fails a check
+    # made before running it (a join on unrelated columns, an alias it
+    # never defined, a column that doesn't exist). Nothing has reached the
+    # database by then. 0 = one correction in all, as before.
+    pre_run_corrections: int = Field(1, ge=0, le=2)
 
 
 # ---------------------------------------------------------------------------
