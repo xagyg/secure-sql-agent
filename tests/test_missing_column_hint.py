@@ -174,6 +174,27 @@ class LinkTable(unittest.TestCase):
                                    pg_error("r.product_id"), self.catalog)
         self.assertNotIn("reaches", text)
 
+    def test_a_column_every_table_has_is_not_a_link(self):
+        # Odoo: create_uid / write_uid reference res_users from every
+        # table, so "res_users reaches name through account_account" was
+        # offered - and crowded out res_users.partner_id -> res_partner.
+        catalog = make_catalog()
+        audit = [{"from_table": name, "from_columns": ("create_uid",),
+                  "to_table": "public.employees", "to_columns": ("employee_id",)}
+                 for name in sorted(catalog.tables) if name != "public.employees"]
+        self.assertGreater(len(audit), 10)
+        catalog.foreign_keys = list(catalog.foreign_keys) + audit + [
+            {"from_table": "public.employees", "from_columns": ("territory_id",),
+             "to_table": "public.territories", "to_columns": ("territory_id",)}]
+        catalog.tables["public.employees"]["columns"].append(
+            {"name": "territory_id", "type": "int", "nullable": True})
+        text = missing_column_hint("SELECT e.region_id FROM employees e",
+                                   pg_error("e.region_id"), catalog)
+        self.assertIn("employees reaches region_id through public.territories: "
+                      "JOIN public.territories ON public.territories.territory_id = "
+                      "e.territory_id", text)
+        self.assertNotIn("create_uid", text)
+
 
 class NotAvailableCorrection(unittest.TestCase):
     """The correction answers DATA_NOT_AVAILABLE: the user is told the data
