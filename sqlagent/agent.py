@@ -31,6 +31,7 @@ from sqlagent.controls.sql_policy import (
     MAX_ROWS,
     TABLE_NOT_AUTHORISED,
     UNPARSEABLE,
+    UNRESOLVED,
     prepare_sql,
 )
 from sqlagent.adaptive.history import format_results_table, summarise_result
@@ -51,13 +52,15 @@ from sqlagent.controls.row_scope import RowScopeError, apply_row_scope
 from sqlagent.execution.engines import active_dialect, active_engine
 from sqlagent.execution.sql_diagnostics import (
     AmbiguousColumnError,
+    JoinMismatchError,
     ambiguous_column_hint,
+    find_mismatched_joins,
+    join_mismatch_hint,
     diagnose_sql_error,
     find_ambiguous_subquery_columns,
     PlaceholderError,
     UnknownColumnError,
     find_placeholders,
-    has_derived_table,
     placeholder_hint,
     similar_tables,
     find_unknown_columns,
@@ -94,7 +97,8 @@ class _Retry:
     _prepare_sql):
 
         kind    "table" (a table outside the role's schema) or "parse"
-                (SQL the parser couldn't read, or a subquery in FROM)
+                (SQL the parser couldn't read, or a reference the query
+                doesn't define - see sql_policy.UNRESOLVED)
         reason  the Reason it was stopped for
         hint    the correction hint, when not the default for its kind
         action  what the log says the model is asked to do
@@ -120,6 +124,16 @@ def _is_unparseable(reason):
     several statements) is a policy decision.
     """
     return getattr(reason, "code", None) == UNPARSEABLE
+
+
+def _is_unresolved(reason):
+    """
+    True when a prepare_sql() failure is a reference the query doesn't
+    define (an alias missing from FROM / JOIN, a column a subquery or WITH
+    query doesn't output): a mistake in the SQL, reported as "error" like
+    unparseable SQL, never as a security block.
+    """
+    return getattr(reason, "code", None) == UNRESOLVED
 
 
 def _result(answer, sql=None, *, blocked=False, reason=None, rule=None,
@@ -189,7 +203,7 @@ def _validation_failure(reason, sql):
 
     rule = block_rule(reason)
 
-    if not _is_unparseable(reason):
+    if not (_is_unparseable(reason) or _is_unresolved(reason)):
         return _policy_block(rule, sql)
 
     message = rule_message(rule)
@@ -207,8 +221,8 @@ def _prepare_sql(sql, security, catalog, table_retry=False):
     stopped the query; errors from the rewrite step are raised for the
     caller to report. retry is None, except with table_retry (the first
     attempt only), when a query stopped because it reads a table outside
-    the role's schema, can't be parsed, or has a subquery in FROM gets a
-    _Retry instead of _Finished (see _prepare_with_retries).
+    the role's schema, can't be parsed, or refers to something it doesn't
+    define gets a _Retry instead of _Finished (see _prepare_with_retries).
     """
     prepared = prepare_sql(sql, security, catalog)
 
@@ -236,14 +250,13 @@ def _prepare_sql(sql, security, catalog, table_retry=False):
         elif table_retry and _is_unparseable(reason):
             logger.info(f"\n[security] {reason}")
             retry = _Retry("parse", reason)
-        elif table_retry and has_derived_table(sql):
-            # A subquery in FROM / JOIN (or a WITH): its columns can't be
-            # tied to a real table, so the policy rejects the query. Not
-            # a security issue - one rewrite without them.
-            logger.info(f"\n[sql] {reason} (a subquery in FROM "
-                        "or JOIN, which can't be checked)")
-            retry = _Retry("parse", reason, hint=_DERIVED_TABLE_HINT,
-                           action="rewrite it without subqueries in FROM")
+        elif table_retry and _is_unresolved(reason):
+            # An alias the query never defines (p.firstname with no
+            # person p), a column a subquery or WITH query doesn't output.
+            # A mistake in the SQL, not a security issue: one rewrite.
+            logger.info(f"\n[sql] {reason}")
+            retry = _Retry("parse", reason, hint=unresolved_hint(reason),
+                           action="fix the query's references")
         else:
             raise _Finished(_validation_failure(reason, prepared.sql))
 
@@ -361,22 +374,27 @@ def _retry_unavailable_table(question, schema, sql, retry, security, catalog):
 # about asking again: the rewrite goes through every check in
 # _prepare_sql() like any other query, and a second parse failure ends it.
 
-_DERIVED_TABLE_HINT = (
-    "SUBQUERY IN FROM NOT ALLOWED\n"
-    "- Subqueries in FROM or JOIN, and WITH clauses, are rejected: their\n"
-    "  columns can't be checked against real tables.\n"
-    "- Read the base tables directly. To compare periods, use conditional\n"
-    "  aggregation, e.g. SUM(CASE WHEN so.date_order >= ... THEN\n"
-    "  so.amount_total ELSE 0 END) AS this_year, and compare the two sums\n"
-    "  in HAVING. A single lookup can be a subquery in WHERE or SELECT.\n"
-)
+def unresolved_hint(reason):
+    """The correction hint for a sql_policy.UNRESOLVED reason. It names
+    only what the model's own SQL wrote (an alias, a column of its own
+    subquery), never anything from the hidden schema."""
+    return (
+        "QUERY REFERENCE NOT DEFINED\n"
+        f"- {reason}\n"
+        "- Every qualifier (x.column) must be a table, subquery or WITH query\n"
+        "  in the FROM or JOIN of that query (or of an enclosing one). Add\n"
+        "  the missing JOIN, or use the alias the table already has.\n"
+        "- A column of a subquery or WITH query must be one it SELECTs: add\n"
+        "  it to that SELECT list (with AS name), then use that name.\n"
+        "- Give each WITH query a name that is not a table name.\n"
+    )
 
 
 def _retry_unparseable(question, schema, sql, retry, security, catalog):
     """
     One rewrite of a query the parser couldn't read, or (retry.hint) one
-    with a subquery in FROM. Returns (sql, withheld) for the rewrite;
-    raises _Finished otherwise (not available / error).
+    that refers to something it doesn't define. Returns (sql, withheld)
+    for the rewrite; raises _Finished otherwise (not available / error).
     """
     hint = retry.hint or (
         "SQL COULD NOT BE PARSED\n"
@@ -384,8 +402,7 @@ def _retry_unparseable(question, schema, sql, retry, security, catalog):
         "  single FROM clause. Put any lookup it needs from another table\n"
         "  in a subquery in the WHERE clause, e.g. col > (SELECT ... FROM\n"
         "  other_table t WHERE t.id = x.other_id) - never a second FROM\n"
-        "  after the WHERE. WITH (CTEs) and subqueries in FROM are not\n"
-        "  allowed.\n"
+        "  after the WHERE. For several steps, use WITH queries (CTEs).\n"
     )
     logger.info(f"\n[agent] Asking Ollama to {retry.action or 'rewrite it as valid SQL'}...")
     return _rewrite_once(
@@ -410,6 +427,9 @@ def _check_before_running(sql, catalog):
         (AmbiguousColumnError, see find_ambiguous_subquery_columns)
       - a column that isn't in the role's catalog (UnknownColumnError;
         only with query.check_columns, see find_unknown_columns)
+      - a join of two key columns that hold different kinds of id
+        (JoinMismatchError; only with query.check_joins, see
+        find_mismatched_joins)
     """
     placeholders = find_placeholders(sql)
     if placeholders:
@@ -422,15 +442,20 @@ def _check_before_running(sql, catalog):
                           for column, inner, outer in ambiguous)
         logger.info(f"\n[sql] Pre-run check: unqualified column in a subquery - {names}")
         raise AmbiguousColumnError(ambiguous)
-    if not get_settings().query.check_columns:
-        return
-    unknown = find_unknown_columns(sql, catalog)
-    if unknown:
-        names = ", ".join(
-            f"{qualifier}.{column}" if qualifier else column
-            for column, qualifier, _ in unknown)
-        logger.info(f"\n[sql] Pre-run check: not in the schema - {names}")
-        raise UnknownColumnError(unknown)
+    if get_settings().query.check_columns:
+        unknown = find_unknown_columns(sql, catalog)
+        if unknown:
+            names = ", ".join(
+                f"{qualifier}.{column}" if qualifier else column
+                for column, qualifier, _ in unknown)
+            logger.info(f"\n[sql] Pre-run check: not in the schema - {names}")
+            raise UnknownColumnError(unknown)
+    if get_settings().query.check_joins:
+        mismatched = find_mismatched_joins(sql, catalog)
+        if mismatched:
+            names = "; ".join(f"{f['left']} = {f['right']}" for f in mismatched)
+            logger.info(f"\n[sql] Pre-run check: join on unrelated columns - {names}")
+            raise JoinMismatchError(mismatched)
 
 
 # The answer to a query that ran and matched nothing.
@@ -831,7 +856,8 @@ def _execute_with_correction(question, schema, sql, generated_sql, withheld,
     except Exception as ex:
         failed = ex
 
-    if isinstance(failed, (UnknownColumnError, PlaceholderError, AmbiguousColumnError)):
+    if isinstance(failed, (UnknownColumnError, PlaceholderError, AmbiguousColumnError,
+                           JoinMismatchError)):
         logger.info("[agent] Not run: correcting it first.")
     else:
         logger.warning(f"\n[SQL ERROR] {failed}")
@@ -906,6 +932,11 @@ def _correction_hint(sql, ex, security, catalog):
     if isinstance(ex, AmbiguousColumnError):
         hint = ambiguous_column_hint(ex.found)
         logger.info("\n[sql] Unqualified column hint for the correction:")
+        logger.info(hint.rstrip())
+        return hint
+    if isinstance(ex, JoinMismatchError):
+        hint = join_mismatch_hint(ex.found)
+        logger.info("\n[sql] Join hint for the correction:")
         logger.info(hint.rstrip())
         return hint
 

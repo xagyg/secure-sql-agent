@@ -273,13 +273,21 @@ class SelectStarSources(unittest.TestCase):
         self.assertIn("c.company_name", p.sql)
         self.assertNotIn("o.order_id", p.sql)
 
-    def test_star_over_a_derived_table_is_refused(self):
-        # Left unexpanded, this would return the restricted columns.
-        for sql in ("SELECT * FROM (SELECT * FROM customers) t",
-                    "SELECT * FROM (SELECT company_name FROM customers) t"):
-            with self.subTest(sql=sql), \
-                    self.assertRaisesRegex(ValueError, "subquery or derived table"):
-                self.prepare(sql)
+    def test_star_over_a_derived_table_is_expanded(self):
+        # Innermost first: the derived table's own * becomes its authorised
+        # columns, and the outer * becomes those (never the restricted ones).
+        p = self.prepare("SELECT * FROM (SELECT * FROM customers) t")
+        self.assertIsNone(p.failure_reason)
+        self.assertIn("t.company_name", self.select_list(p.sql))
+        for restricted in ("fax", "address", "phone"):
+            self.assertNotIn(restricted, p.sql)
+        p = self.prepare("SELECT * FROM (SELECT company_name FROM customers) t")
+        self.assertIsNone(p.failure_reason)
+        self.assertTrue(p.sql.startswith("SELECT t.company_name FROM"))
+
+    def test_star_over_a_table_function_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "subquery or derived table"):
+            self.prepare("SELECT * FROM (VALUES (1, 2)) AS v(a, b)")
 
     def test_alias_star_for_a_subquery_table_is_refused(self):
         with self.assertRaisesRegex(ValueError, "Unable to determine table for 'o.\\*'"):

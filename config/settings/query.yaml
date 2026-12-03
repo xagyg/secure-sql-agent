@@ -35,3 +35,11 @@ max_scope_values: 1000
 # trip. Only tables in the catalog are checked; anything else is left to
 # the database.
 check_columns: true
+
+# Before a query runs, check every join (and any column = column
+# comparison) against the foreign keys. Two key columns that hold
+# different kinds of id - person.businessentityid = address.addressid -
+# would run and pair unrelated rows; the query goes to the correction
+# step instead, told which columns each side does match. Columns that
+# aren't part of a foreign key are left to the database.
+check_joins: true

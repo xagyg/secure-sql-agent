@@ -450,6 +450,21 @@ class Pipeline(unittest.TestCase):
     def test_view_not_allowed(self):
         self.assertIn("not authorised", self.prepare("SELECT * FROM dbo.Invoices").failure_reason)
 
+    def test_with_query_and_derived_table(self):
+        r = self.prepare("WITH t AS (SELECT CustomerID, COUNT(*) AS n FROM dbo.Orders "
+                         "GROUP BY CustomerID) SELECT c.CompanyName, t.n FROM dbo.Customers c "
+                         "JOIN t ON t.CustomerID = c.CustomerID")
+        self.assertIsNone(r.failure_reason)
+        self.assertIn("TOP 100", r.sql)
+        sqlglot.parse_one(r.sql, read="tsql")
+        r = self.prepare("SELECT * FROM (SELECT * FROM dbo.Customers) AS d")
+        self.assertIsNone(r.failure_reason)
+        self.assertNotIn("Phone", r.sql)
+
+    def test_denied_column_through_a_with_query_is_blocked(self):
+        r = self.prepare("WITH t AS (SELECT c.Phone AS p FROM dbo.Customers c) SELECT p FROM t")
+        self.assertIn("not authorised", r.failure_reason)
+
     def test_three_part_name_blocked(self):
         r = self.prepare("SELECT CompanyName FROM Northwind.dbo.Customers")
         self.assertIn("Cross-database", r.failure_reason)

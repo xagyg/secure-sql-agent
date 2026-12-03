@@ -225,6 +225,11 @@ class QuerySettings(_Strict):
     # running it; a column that isn't there goes straight to correction
     # (sql_diagnostics.find_unknown_columns).
     check_columns: bool = True
+    # Before a query runs, check each column = column comparison against
+    # the foreign keys: two key columns that hold different kinds of id
+    # (businessentityid = addressid) go to correction, with the columns
+    # that do match (sql_diagnostics.find_mismatched_joins).
+    check_joins: bool = True
 
 
 # ---------------------------------------------------------------------------

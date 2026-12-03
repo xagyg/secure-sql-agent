@@ -95,7 +95,10 @@ class PostgresEngine(Engine):
 * Table and column names are lowercase/snake_case unless the schema
   above shows otherwise — do not invent camelCase names.
 * Only use double quotes around an identifier if the schema above
-  shows it needs them (e.g. a mixed-case or reserved-word name)."""
+  shows it needs them (e.g. a mixed-case or reserved-word name).
+* Dates: CURRENT_DATE / NOW(), never GETDATE(). date - date is a whole
+  number of days: use it as it is ((CURRENT_DATE - d) / 365.25 for
+  years), never EXTRACT(DAY FROM date - date)."""
 
     # -- connection ---------------------------------------------------------
 

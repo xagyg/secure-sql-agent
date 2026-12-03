@@ -6,7 +6,7 @@ from contextlib import closing
 
 from sqlglot import exp
 
-from sqlagent.controls.sql_policy import parse_single_sql
+from sqlagent.controls.sql_policy import parse_single_sql, query_scopes
 from sqlagent.adaptive.semantic_model import default_semantic_model
 from sqlagent.controls.security_utils import (
     contains_case_insensitive,
@@ -532,20 +532,6 @@ def placeholder_hint(placeholders):
     )
 
 
-def has_derived_table(sql):
-    """True when the SQL has a subquery in FROM or JOIN, or a WITH clause:
-    the policy can't tie their columns to a real table, so it rejects
-    them."""
-    try:
-        tree = parse_single_sql(sql)
-    except ValueError:
-        return False
-    if tree.find(exp.CTE):
-        return True
-    return any(isinstance(node.parent, (exp.From, exp.Join))
-               for node in tree.find_all(exp.Subquery))
-
-
 class UnknownColumnError(Exception):
     """Columns the SQL names that aren't in the role's catalog (a list of
     (column, qualifier, table) from find_unknown_columns). str() is the
@@ -766,4 +752,164 @@ def ambiguous_column_hint(found):
         "  every column in the subquery, e.g.\n"
         "  FROM customers c WHERE EXISTS (SELECT 1 FROM orders o\n"
         "  WHERE o.customer_id = c.id).")
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# A join on two columns that hold different kinds of id
+# ---------------------------------------------------------------------------
+# The database joins any two columns of compatible type, so
+#
+#     JOIN person.address a ON be.businessentityid = a.addressid
+#
+# runs and returns plausible numbers built from rows that have nothing to
+# do with each other (AdventureWorks Q73: a correction "fixed" a missing
+# column that way). The foreign keys say which columns hold the same kind
+# of id: a column and the key it references, and everything that
+# references that key (customer.personid, person.businessentityid,
+# businessentityaddress.businessentityid ...). Two key columns compared
+# with = that belong to different groups are flagged before the query
+# runs, and the correction is told which columns do match.
+#
+# Like the column check, it only errs towards running the query: a column
+# that isn't part of any foreign key, a comparison it can't tie to two
+# catalog tables, or anything other than column = column is left alone.
+
+
+class JoinMismatchError(Exception):
+    """Columns compared with = that hold different kinds of id (a list of
+    findings from find_mismatched_joins). The correction is told which
+    columns each one does match (join_mismatch_hint)."""
+
+    def __init__(self, found):
+        self.found = list(found)
+        first = self.found[0]
+        super().__init__(
+            f"{first['text']} compares {first['left']} with {first['right']}, "
+            "which hold different kinds of id")
+
+
+def _key_groups(catalog):
+    """(table, column) -> group id, and group id -> sorted members, from
+    the catalog's relationships (foreign keys and declared ones). Every
+    column pair of a composite key is linked too."""
+    parent = {}
+
+    def find(node):
+        parent.setdefault(node, node)
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    for relationship in catalog.foreign_keys:
+        for from_column, to_column in zip(relationship["from_columns"],
+                                          relationship["to_columns"]):
+            a = (relationship["from_table"], from_column)
+            b = (relationship["to_table"], to_column)
+            parent[find(a)] = find(b)
+
+    group_of, members = {}, {}
+    for node in list(parent):
+        root = find(node)
+        key = (node[0].lower(), node[1].lower())
+        group_of[key] = root
+        members.setdefault(root, []).append(node)
+    return group_of, {root: sorted(m) for root, m in members.items()}
+
+
+def _column_source(column, scope, scopes, catalog):
+    """(catalog table name, column name) for a column of a real catalog
+    table, or None when it can't be tied to exactly one."""
+    if scope is None:
+        return None
+    if column.table:
+        source = scopes.lookup(scope, column.table)
+        candidates = [source] if isinstance(source, exp.Table) else []
+    else:
+        candidates = [s for s in scope.sources.values() if isinstance(s, exp.Table)]
+    found = []
+    for table in candidates:
+        if id(table) in scopes.cte_refs or not isinstance(table.this, exp.Identifier):
+            continue
+        full = catalog.resolve_table_name(full_table_name(table.name, table.db))
+        entry = catalog.tables.get(full) if full else None
+        if entry and any(c["name"].lower() == column.name.lower() for c in entry["columns"]):
+            found.append(full)
+    return (found[0], column.name) if len(found) == 1 else None
+
+
+def find_mismatched_joins(sql, catalog):
+    """
+    [{"text", "left", "right", "left_matches", "right_matches"}] for each
+    column = column comparison whose two columns both belong to a foreign
+    key, but to different groups (see _key_groups) - in order, each once.
+    left / right are "schema.table.column"; the *_matches list the other
+    columns of the same group (only tables in the role's catalog: the
+    relationships were filtered when the catalog was loaded). [] when
+    there are none, or the SQL can't be parsed or analysed.
+    """
+    try:
+        tree = parse_single_sql(sql)
+    except ValueError:
+        return []
+    scopes = query_scopes(tree)
+    if scopes is None:
+        return []
+    group_of, members = _key_groups(catalog)
+    if not group_of:
+        return []
+
+    found, seen = [], set()
+    for eq in tree.find_all(exp.EQ):
+        left, right = eq.this, eq.expression
+        if not (isinstance(left, exp.Column) and isinstance(right, exp.Column)):
+            continue
+        scope = scopes.scope_of(eq)
+        a = _column_source(left, scope, scopes, catalog)
+        b = _column_source(right, scope, scopes, catalog)
+        if a is None or b is None:
+            continue
+        group_a = group_of.get((a[0].lower(), a[1].lower()))
+        group_b = group_of.get((b[0].lower(), b[1].lower()))
+        if group_a is None or group_b is None or group_a == group_b:
+            continue
+        key = frozenset((group_a, group_b))
+        if key in seen:
+            continue
+        seen.add(key)
+
+        def others(group, own):
+            return [f"{t}.{c}" for t, c in members[group]
+                    if (t.lower(), c.lower()) != (own[0].lower(), own[1].lower())]
+
+        found.append({
+            "text": eq.sql(dialect=active_engine().dialect),
+            "left": f"{a[0]}.{a[1]}",
+            "right": f"{b[0]}.{b[1]}",
+            "left_matches": others(group_a, a),
+            "right_matches": others(group_b, b),
+        })
+    return found
+
+
+# Most matching columns named per side in the hint.
+JOIN_HINT_MATCHES = 8
+
+
+def join_mismatch_hint(found):
+    """The JOIN ON UNRELATED COLUMNS block for correct_sql()."""
+    lines = ["JOIN ON UNRELATED COLUMNS"]
+    for f in found:
+        lines.append(f"- {f['text']}: {f['left']} and {f['right']} are different "
+                     "kinds of id, so this pairs rows that have nothing to do with "
+                     "each other.")
+        for side, matches in ((f["left"], f["left_matches"]),
+                              (f["right"], f["right_matches"])):
+            if matches:
+                shown = ", ".join(matches[:JOIN_HINT_MATCHES])
+                more = " ..." if len(matches) > JOIN_HINT_MATCHES else ""
+                lines.append(f"  {side} matches: {shown}{more}")
+    lines.append("Join on columns that match - often through a table that links "
+                 "the two (it has a column matching each side).")
     return "\n".join(lines) + "\n"
