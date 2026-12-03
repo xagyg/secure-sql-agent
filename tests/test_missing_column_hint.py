@@ -174,6 +174,54 @@ class LinkTable(unittest.TestCase):
                                    pg_error("r.product_id"), self.catalog)
         self.assertNotIn("reaches", text)
 
+    def test_a_column_every_table_has_is_not_a_link(self):
+        # Odoo: create_uid / write_uid reference res_users from every
+        # table, so "res_users reaches name through account_account" was
+        # offered - and crowded out res_users.partner_id -> res_partner.
+        catalog = make_catalog()
+        audit = [{"from_table": name, "from_columns": ("create_uid",),
+                  "to_table": "public.employees", "to_columns": ("employee_id",)}
+                 for name in sorted(catalog.tables) if name != "public.employees"]
+        self.assertGreater(len(audit), 10)
+        catalog.foreign_keys = list(catalog.foreign_keys) + audit + [
+            {"from_table": "public.employees", "from_columns": ("territory_id",),
+             "to_table": "public.territories", "to_columns": ("territory_id",)}]
+        catalog.tables["public.employees"]["columns"].append(
+            {"name": "territory_id", "type": "int", "nullable": True})
+        text = missing_column_hint("SELECT e.region_id FROM employees e",
+                                   pg_error("e.region_id"), catalog)
+        self.assertIn("employees reaches region_id through public.territories: "
+                      "JOIN public.territories ON public.territories.territory_id = "
+                      "e.territory_id", text)
+        self.assertNotIn("create_uid", text)
+
+    def test_the_link_the_table_note_names_comes_first(self):
+        # Odoo Q65 / Q73: res_users' note says to join res_partner, but
+        # res_company and gamification_karma_rank were listed before it.
+        catalog = make_catalog()
+        catalog.tables["public.orders"]["description"] = (
+            "The ship-to details are on the shipper: join shippers ON "
+            "shippers.shipper_id = orders.ship_via.")
+        text = missing_column_hint("SELECT o.company_name FROM orders o",
+                                   pg_error("o.company_name"), catalog)
+        links = [line for line in text.splitlines() if " reaches " in line]
+        self.assertIn("through public.shippers", links[0])
+        self.assertTrue(any("through public.customers" in line for line in links))
+
+    def test_one_way_to_each_table(self):
+        # Odoo Q65: res_users -> res_partner by partner_id, and back by
+        # res_partner.buyer_id: listed twice, crowding out a third table.
+        catalog = make_catalog()
+        catalog.foreign_keys = list(catalog.foreign_keys) + [
+            {"from_table": "public.customers", "from_columns": ("account_manager_id",),
+             "to_table": "public.orders", "to_columns": ("order_id",)}]
+        text = missing_column_hint("SELECT o.company_name FROM orders o",
+                                   pg_error("o.company_name"), catalog)
+        links = [line for line in text.splitlines() if " reaches " in line]
+        self.assertEqual(sum("through public.customers" in line for line in links), 1)
+        self.assertIn("ON public.customers.customer_id = o.customer_id",
+                      next(line for line in links if "public.customers" in line))
+
 
 class NotAvailableCorrection(unittest.TestCase):
     """The correction answers DATA_NOT_AVAILABLE: the user is told the data

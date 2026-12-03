@@ -408,6 +408,11 @@ def missing_column_hint(sql, error_text, catalog, unknown=None):
 # Most "connects through" suggestions per missing column.
 LINK_TABLE_SUGGESTIONS = 3
 
+# A column that references the table from more tables than this is
+# bookkeeping, not a way to reach anything: Odoo's create_uid / write_uid
+# point at res_users from every table.
+LINK_TABLE_COMMON_REFERENCE = 10
+
 
 def _link_table_lines(catalog, by_reference, column_name, qualifier):
     """
@@ -433,29 +438,54 @@ def _link_table_lines(catalog, by_reference, column_name, qualifier):
         return entry is not None and any(
             c["name"].lower() == wanted for c in entry["columns"])
 
-    lines = []
-    for r in getattr(catalog, "foreign_keys", None) or []:
-        if len(r["from_columns"]) != 1:
-            continue
+    relationships = [r for r in getattr(catalog, "foreign_keys", None) or []
+                     if len(r["from_columns"]) == 1]
+    # How many tables reference this one through each column name.
+    referencing = {}
+    for r in relationships:
+        if r["to_table"].lower() == own:
+            referencing.setdefault(r["from_columns"][0].lower(), set()).add(
+                r["from_table"].lower())
+
+    # A table this one references comes first: one row each, so it is a
+    # lookup (res_users.partner_id -> res_partner.name).
+    outgoing, incoming = [], []
+    for r in relationships:
         from_table, to_table = r["from_table"], r["to_table"]
         from_column, to_column = r["from_columns"][0], r["to_columns"][0]
-        if to_table.lower() == own and from_table.lower() != own and has(from_table):
-            # A table that references this one and has the column.
-            line = (f"- {table['name']} reaches {column_name} through {from_table}: "
-                    f"JOIN {from_table} ON {from_table}.{from_column} = "
-                    f"{qualifier}.{to_column}, then use {from_table}.{column_name}.")
-        elif from_table.lower() == own and to_table.lower() != own and has(to_table):
-            # A table this one references, which has the column.
-            line = (f"- {table['name']} reaches {column_name} through {to_table}: "
-                    f"JOIN {to_table} ON {to_table}.{to_column} = "
-                    f"{qualifier}.{from_column}, then use {to_table}.{column_name}.")
-        else:
-            continue
-        if line not in lines:
+        if from_table.lower() == own and to_table.lower() != own and has(to_table):
+            outgoing.append(
+                f"- {table['name']} reaches {column_name} through {to_table}: "
+                f"JOIN {to_table} ON {to_table}.{to_column} = "
+                f"{qualifier}.{from_column}, then use {to_table}.{column_name}.")
+        elif (to_table.lower() == own and from_table.lower() != own and has(from_table)
+              and len(referencing[from_column.lower()]) <= LINK_TABLE_COMMON_REFERENCE):
+            incoming.append(
+                f"- {table['name']} reaches {column_name} through {from_table}: "
+                f"JOIN {from_table} ON {from_table}.{from_column} = "
+                f"{qualifier}.{to_column}, then use {from_table}.{column_name}.")
+    # A link the table's own note names comes first: res_users says "join
+    # res_partner ON res_partner.id = res_users.partner_id", and Odoo Q65
+    # and Q73 gave up on the name when res_partner was listed third.
+    note = (table.get("description") or "").lower()
+
+    def named_in_note(line):
+        linked = line.split(" through ", 1)[1].split(":", 1)[0]
+        return re.search(rf"\b{re.escape(linked.split('.')[-1].lower())}\b", note) is not None
+
+    def linked_table(line):
+        return line.split(" through ", 1)[1].split(":", 1)[0]
+
+    ordered = list(dict.fromkeys(outgoing + incoming))
+    ordered.sort(key=lambda line: not named_in_note(line))
+    # One way to each table: Odoo Q65 got res_users -> res_partner twice
+    # (partner_id, and res_partner.buyer_id), which crowded out a third.
+    seen, lines = set(), []
+    for line in ordered:
+        if linked_table(line) not in seen:
+            seen.add(linked_table(line))
             lines.append(line)
-        if len(lines) >= LINK_TABLE_SUGGESTIONS:
-            break
-    return lines
+    return lines[:LINK_TABLE_SUGGESTIONS]
 
 
 def _missing_column_lines(tree, by_reference, column_name, qualifier, noted):

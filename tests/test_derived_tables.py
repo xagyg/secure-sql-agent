@@ -232,6 +232,44 @@ class Blocked(_Base):
         self.ok("SELECT o.order_id FROM orders o WHERE EXISTS "
                 "(SELECT 1 FROM orders o WHERE o.freight > 10)")
 
+    def test_alias_used_in_an_on_before_its_join(self):
+        # Odoo Q35's correction: ON sm.purchase_line_id = pol.id, with
+        # JOIN purchase_order_line pol on the next line.
+        p = self.blocked("SELECT o.order_id FROM orders o "
+                         "JOIN order_details od ON od.product_id = p.product_id "
+                         "JOIN products p ON p.product_id = od.product_id",
+                         sql_policy.UNRESOLVED)
+        self.assertIn("'p' is used in the ON of JOIN order_details od before it is "
+                      "joined (JOIN products p comes later)", p.failure_reason)
+        # In order it is fine; so is an outer query's alias in a subquery's ON.
+        self.ok("SELECT o.order_id FROM orders o "
+                "JOIN order_details od ON od.order_id = o.order_id "
+                "JOIN products p ON p.product_id = od.product_id")
+        self.ok("SELECT o.order_id FROM orders o WHERE EXISTS (SELECT 1 FROM "
+                "order_details od JOIN products p ON p.product_id = od.product_id "
+                "AND od.order_id = o.order_id)")
+
+    def test_join_out_of_order_in_a_correction_gets_one_more_correction(self):
+        import contextlib, io
+        from unittest import mock
+        from sqlagent import agent
+        bad_join = ("SELECT c.company_name FROM orders o "
+                    "JOIN customers c ON c.custid = o.customer_id")
+        out_of_order = ("SELECT c.company_name FROM orders o "
+                        "JOIN order_details od ON od.order_id = c.customer_id "
+                        "JOIN customers c ON c.customer_id = o.customer_id")
+        good = ("SELECT c.company_name FROM orders o "
+                "JOIN customers c ON c.customer_id = o.customer_id")
+        with mock.patch.object(agent, "generate_sql", return_value=bad_join), \
+             mock.patch.object(agent, "correct_sql", side_effect=[out_of_order, good]) as correct, \
+             mock.patch.object(agent, "_execute", return_value=([{"n": 1}], [])) as execute, \
+             mock.patch.object(agent, "explain_results", return_value="ok"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = agent.run_agent("customers?", self.catalog, [], self.security)
+        self.assertIn("before it is joined", correct.call_args_list[1][0][4])
+        execute.assert_called_once()
+        self.assertFalse(result["blocked"])
+
     def test_undefined_alias_in_a_correction_gets_one_more_correction(self):
         # AdventureWorks Q67: the correction used an alias (e) it never defined.
         import contextlib, io

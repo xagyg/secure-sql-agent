@@ -133,6 +133,74 @@ sql_examples:
       WHERE so.state = 'sale'
         AND so.date_order >= date_trunc('year', CURRENT_DATE)
       GROUP BY up.name ORDER BY revenue DESC
+  - question: which salespeople sold the most to customers in Australia?
+    note: >-
+      the salesperson's partner (sp, through res_users) and the customer
+      (c, through the order's partner) are different res_partner rows -
+      give each its own alias; country codes are on res_country.code
+    sql: >-
+      SELECT sp.name AS salesperson, SUM(so.amount_total) AS revenue
+      FROM sale_order so
+      JOIN res_users u ON u.id = so.user_id
+      JOIN res_partner sp ON sp.id = u.partner_id
+      JOIN res_partner p ON p.id = so.partner_id
+      JOIN res_partner c ON c.id = p.commercial_partner_id
+      JOIN res_country co ON co.id = c.country_id
+      WHERE so.state = 'sale' AND co.code = 'AU'
+      GROUP BY sp.name ORDER BY revenue DESC
+  - question: how many tasks does each project manager have?
+    note: >-
+      the project manager is project_project.user_id, a user - the name is
+      on the user's partner; project names are JSONB
+    sql: >-
+      SELECT pm.name AS project_manager, pr.name->>'en_US' AS project,
+             COUNT(t.id) AS tasks
+      FROM project_project pr
+      JOIN res_users u ON u.id = pr.user_id
+      JOIN res_partner pm ON pm.id = u.partner_id
+      LEFT JOIN project_task t ON t.project_id = pr.id AND t.active
+      WHERE pr.active
+      GROUP BY pm.name, pr.name->>'en_US' ORDER BY pm.name, project
+  - question: which vendors' products earn us the best margin?
+    note: >-
+      use the margin stored on the order line - it is already the profit;
+      margin % = 100 * SUM(margin) / SUM(price_subtotal), from totals, not
+      an average of line percentages; product_supplierinfo has a row per
+      price break, so
+      take DISTINCT vendor and product first or sales repeat; a product
+      with two vendors counts for both
+    sql: >-
+      SELECT v.name AS vendor, SUM(l.price_subtotal) AS net_revenue,
+             SUM(l.margin) AS margin,
+             ROUND(100 * SUM(l.margin) / NULLIF(SUM(l.price_subtotal), 0), 1) AS margin_pct
+      FROM sale_order_line l
+      JOIN sale_order so ON so.id = l.order_id
+      JOIN product_product pp ON pp.id = l.product_id
+      JOIN (SELECT DISTINCT product_tmpl_id, partner_id
+            FROM product_supplierinfo) si ON si.product_tmpl_id = pp.product_tmpl_id
+      JOIN res_partner v ON v.id = si.partner_id
+      WHERE so.state = 'sale' AND l.display_type IS NULL
+      GROUP BY v.name ORDER BY margin DESC
+  - question: which suppliers have the longest average delivery times?
+    note: >-
+      purchase_order has no order_line_id and stock_move no date_done: go
+      purchase_order -> purchase_order_line (order_id) -> stock_move
+      (purchase_line_id) -> stock_picking (picking_id), and count each
+      done receipt once; delivery time = date_done - date_approve, in days
+    sql: >-
+      SELECT v.name AS supplier, COUNT(*) AS receipts,
+             ROUND(AVG(EXTRACT(EPOCH FROM r.date_done - r.date_approve) / 86400)::numeric, 1)
+               AS avg_delivery_days
+      FROM (SELECT DISTINCT po.id AS po_id, po.partner_id, po.date_approve,
+                   sp.id AS picking_id, sp.date_done
+            FROM purchase_order po
+            JOIN purchase_order_line pol ON pol.order_id = po.id
+            JOIN stock_move sm ON sm.purchase_line_id = pol.id
+            JOIN stock_picking sp ON sp.id = sm.picking_id
+            WHERE po.state = 'purchase' AND sm.state = 'done'
+              AND sp.date_done IS NOT NULL AND po.date_approve IS NOT NULL) r
+      JOIN res_partner v ON v.id = r.partner_id
+      GROUP BY v.name ORDER BY avg_delivery_days DESC
   - question: which customer invoices are overdue?
     sql: >-
       SELECT m.name, p.name AS customer, m.invoice_date_due, m.amount_residual

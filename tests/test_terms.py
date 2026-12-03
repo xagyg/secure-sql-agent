@@ -265,10 +265,66 @@ class ShippedTermsInTableBlocks(unittest.TestCase):
     def test_every_shipped_model_loads_its_terms(self):
         # A leftover top-level terms: section would stop the load.
         for database, count in (("northwind", 2), ("northwind_mssql", 2),
-                                ("adventureworks", 16), ("odoo", 26)):
+                                ("adventureworks", 19), ("odoo", 28)):
             with self.subTest(database=database):
                 semantic = load_semantic_model(CONFIG / database / "semantic")
                 self.assertEqual(len(semantic.terms), count)
+
+
+def definitions(catalog, table):
+    return {t["name"]: t["definition"] for t in catalog.tables[table]["terms"]}
+
+
+class RowTermsFromBatchRuns(unittest.TestCase):
+    """Terms that replace prose the model kept misreading: who is a
+    manager (AdventureWorks Q67 counted 46, leaving out the CEO), which
+    products never sold (Q27), which POs arrived late (Odoo Q40 compared
+    scheduled_date). Each must attach - its tables and columns loaded,
+    only EXISTS subqueries - or it silently drops out of the prompt."""
+
+    def test_adventureworks(self):
+        catalog = make_catalog(
+            exclude=set(NORTHWIND),
+            semantic=load_semantic_model(CONFIG / "adventureworks" / "semantic"),
+            extra_tables={
+                "humanresources.employee": ["businessentityid", "organizationnode",
+                                            "currentflag", "salariedflag"],
+                "production.product": ["productid", "makeflag", "finishedgoodsflag",
+                                       "sellenddate"],
+                "sales.salesorderdetail": ["salesorderid", "productid"],
+            })
+        manager = definitions(catalog, "humanresources.employee")["manager"]
+        self.assertIn("<> '/'", manager)
+        self.assertIn("= employee.organizationnode", manager)
+        product = definitions(catalog, "production.product")
+        self.assertTrue(product["sold"].startswith("EXISTS"))
+        self.assertTrue(product["never_sold"].startswith("NOT EXISTS"))
+
+    def test_adventureworks_without_sales_lines(self):
+        # A role that can't see sales lines doesn't get the sold terms.
+        catalog = make_catalog(
+            exclude=set(NORTHWIND),
+            semantic=load_semantic_model(CONFIG / "adventureworks" / "semantic"),
+            extra_tables={"production.product": ["productid", "makeflag",
+                                                 "finishedgoodsflag", "sellenddate"]})
+        self.assertNotIn("sold", definitions(catalog, "production.product"))
+        self.assertNotIn("never_sold", definitions(catalog, "production.product"))
+
+    def test_odoo(self):
+        catalog = make_catalog(
+            exclude=set(NORTHWIND),
+            semantic=load_semantic_model(ODOO_SEMANTIC_PATH),
+            extra_tables={
+                "public.purchase_order": ["id", "state", "receipt_status", "date_planned"],
+                "public.purchase_order_line": ["id", "order_id"],
+                "public.stock_move": ["id", "purchase_line_id", "picking_id"],
+                "public.stock_picking": ["id", "state", "date_done"],
+                "public.hr_employee": ["id", "parent_id", "active"],
+            })
+        late = definitions(catalog, "public.purchase_order")["received_late"]
+        self.assertIn("date_done > purchase_order.date_planned", late)
+        self.assertIn("s.parent_id = hr_employee.id",
+                      definitions(catalog, "public.hr_employee")["manager"])
 
 
 if __name__ == "__main__":
