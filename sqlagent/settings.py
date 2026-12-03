@@ -230,6 +230,11 @@ class QuerySettings(_Strict):
     # (businessentityid = addressid) go to correction, with the columns
     # that do match (sql_diagnostics.find_mismatched_joins).
     check_joins: bool = True
+    # SUM / COUNT / AVG over a table joined to two tables with many rows
+    # per row of it (product -> purchase lines and sales lines) repeats
+    # rows and inflates the totals: sent to correction, told to total
+    # each table first (sql_diagnostics.find_fan_out).
+    check_fan_out: bool = True
     # How many more corrections a correction gets when it fails a check
     # made before running it (a join on unrelated columns, an alias it
     # never defined, a column that doesn't exist). Nothing has reached the

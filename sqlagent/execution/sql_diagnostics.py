@@ -872,8 +872,66 @@ def _key_groups(catalog):
     return group_of, {root: sorted(m) for root, m in members.items()}
 
 
+def _key_references(catalog):
+    """(table, column) -> set of (table, column) it references directly,
+    lower case, from the catalog's relationships."""
+    references = {}
+    for relationship in catalog.foreign_keys:
+        for from_column, to_column in zip(relationship["from_columns"],
+                                          relationship["to_columns"]):
+            a = (relationship["from_table"].lower(), from_column.lower())
+            b = (relationship["to_table"].lower(), to_column.lower())
+            references.setdefault(a, set()).add(b)
+    return references
+
+
+def _ancestors(node, references):
+    """`node` and every column it reaches by following references."""
+    seen, todo = set(), [node]
+    while todo:
+        current = todo.pop()
+        if current not in seen:
+            seen.add(current)
+            todo.extend(references.get(current, ()))
+    return seen
+
+
+def same_kind_of_id(a, b, references):
+    """
+    True when key columns a and b (lower-case (table, column)) hold the
+    same kind of id:
+      - one leads to the other (orders.employee_id -> employees), or
+      - one is a plain reference - no foreign key points at it - to
+        something the other leads to: businessentityaddress
+        .businessentityid references businessentity, which
+        customer.personid reaches through person, so either fits it.
+    Sharing only a distant ancestor is not enough: vendorid and
+    salespersonid both end at businessentity, and person.businessentityid
+    references it too, but a vendor is never a salesperson or a person.
+    """
+    up_a, up_b = _ancestors(a, references), _ancestors(b, references)
+    if a in up_b or b in up_a:
+        return True
+    referenced = _referenced(references)
+    if a not in referenced and references.get(a, set()) & up_b:
+        return True
+    return b not in referenced and bool(references.get(b, set()) & up_a)
+
+
+def _referenced(references):
+    """Every column some foreign key points at (taken as unique)."""
+    return set().union(*references.values()) if references else set()
+
+
 def _column_source(column, scope, scopes, catalog):
     """(catalog table name, column name) for a column of a real catalog
+    table, or None when it can't be tied to exactly one."""
+    found = _column_table(column, scope, scopes, catalog)
+    return (found[1], column.name) if found else None
+
+
+def _column_table(column, scope, scopes, catalog):
+    """(table node, catalog table name) for a column of a real catalog
     table, or None when it can't be tied to exactly one."""
     if scope is None:
         return None
@@ -889,8 +947,8 @@ def _column_source(column, scope, scopes, catalog):
         full = catalog.resolve_table_name(full_table_name(table.name, table.db))
         entry = catalog.tables.get(full) if full else None
         if entry and any(c["name"].lower() == column.name.lower() for c in entry["columns"]):
-            found.append(full)
-    return (found[0], column.name) if len(found) == 1 else None
+            found.append((table, full))
+    return found[0] if len(found) == 1 else None
 
 
 def find_mismatched_joins(sql, catalog):
@@ -913,6 +971,11 @@ def find_mismatched_joins(sql, catalog):
     group_of, members = _key_groups(catalog)
     if not group_of:
         return []
+    references = _key_references(catalog)
+
+    def related(x, y):
+        return same_kind_of_id((x[0].lower(), x[1].lower()),
+                               (y[0].lower(), y[1].lower()), references)
 
     found, seen = [], set()
     for eq in tree.find_all(exp.EQ):
@@ -934,16 +997,20 @@ def find_mismatched_joins(sql, catalog):
         seen.add(key)
 
         def others(group, own):
+            # Only columns that are this column's kind of id, not every
+            # column that shares a distant ancestor (see same_kind_of_id).
             return [f"{t}.{c}" for t, c in members[group]
-                    if (t.lower(), c.lower()) != (own[0].lower(), own[1].lower())]
+                    if (t.lower(), c.lower()) != (own[0].lower(), own[1].lower())
+                    and related((t, c), own)]
 
-        def instead(own, other_group):
+        def instead(own, other):
             # Columns of this side's own table that ARE the other side's
             # kind of id: customer.customerid = bea.businessentityid ->
             # customer.personid / customer.storeid. The fix the model
             # needs is usually one of these, not a different table.
-            return [f"{t}.{c}" for t, c in members[other_group]
-                    if t.lower() == own[0].lower() and c.lower() != own[1].lower()]
+            return [f"{t}.{c}" for t, c in members[group_of[(other[0].lower(), other[1].lower())]]
+                    if t.lower() == own[0].lower() and c.lower() != own[1].lower()
+                    and related((t, c), other)]
 
         found.append({
             "text": eq.sql(dialect=active_engine().dialect),
@@ -951,8 +1018,8 @@ def find_mismatched_joins(sql, catalog):
             "right": f"{b[0]}.{b[1]}",
             "left_matches": others(group_a, a),
             "right_matches": others(group_b, b),
-            "left_instead": instead(a, group_b),
-            "right_instead": instead(b, group_a),
+            "left_instead": instead(a, b),
+            "right_instead": instead(b, a),
         })
     return found
 
@@ -983,4 +1050,167 @@ def join_mismatch_hint(found):
                 lines.append(f"  {side} matches: {shown}{more}")
     lines.append("Join on columns that match - often through a table that links "
                  "the two (it has a column matching each side).")
+    return "\n".join(lines) + "\n"
+
+# ---------------------------------------------------------------------------
+# Totals multiplied by the joins (fan-out)
+# ---------------------------------------------------------------------------
+# A table joined to two others that each have many rows for one of its rows
+# (product -> purchase order lines and product -> sales order lines) pairs
+# every row of one with every row of the other. The query runs, and SUM,
+# COUNT and AVG come out too big (AdventureWorks Q105: 13.7 billion of
+# purchases for Accessories). Flagged before the query runs when the same
+# SELECT aggregates; the correction is told to total each table first.
+#
+# Errs towards running the query: only joins on foreign keys count, a
+# column referenced by a foreign key is taken as unique (the "one" side),
+# and MIN, MAX and COUNT(DISTINCT ...) are left alone.
+
+
+class FanOutError(Exception):
+    """Aggregates over a table joined to two one-to-many tables (a list of
+    findings from find_fan_out; the hint is fan_out_hint)."""
+
+    def __init__(self, found):
+        self.found = list(found)
+        first = self.found[0]
+        super().__init__(
+            f"{first['parent']} is joined to {' and '.join(first['children'])}, "
+            "which each have many rows per row of it")
+
+
+def _multiplying_aggregate(select, scope, scopes):
+    """The first SUM / AVG / COUNT (not COUNT(DISTINCT ...)) of this
+    SELECT itself, as SQL, or None."""
+    for node in select.find_all(exp.Sum, exp.Avg, exp.Count):
+        if scopes.scope_of(node) is not scope:
+            continue
+        if isinstance(node, exp.Count) and isinstance(node.this, exp.Distinct):
+            continue
+        return node.sql(dialect=active_engine().dialect)
+    return None
+
+
+def find_fan_out(sql, catalog):
+    """
+    [{"parent", "children", "aggregate"}] for each SELECT that aggregates
+    and joins one table to two or more tables on the many side of a
+    foreign key to it (or two such tables to each other on the key they
+    share). parent / children are catalog table names. [] when there are
+    none, or the SQL can't be parsed or analysed.
+    """
+    try:
+        tree = parse_single_sql(sql)
+    except ValueError:
+        return []
+    scopes = query_scopes(tree)
+    if scopes is None:
+        return []
+    references = _key_references(catalog)
+    if not references:
+        return []
+    referenced = _referenced(references)
+
+    def many(key):
+        return key in references and key not in referenced
+
+    found = []
+    for scope in scopes.scopes:
+        select = scope.expression
+        if not isinstance(select, exp.Select):
+            continue
+        aggregate = _multiplying_aggregate(select, scope, scopes)
+        if aggregate is None:
+            continue
+        children, names, links = {}, {}, {}
+        for eq in select.find_all(exp.EQ):
+            if scopes.scope_of(eq) is not scope:
+                continue
+            left, right = eq.this, eq.expression
+            if not (isinstance(left, exp.Column) and isinstance(right, exp.Column)):
+                continue
+            a = _column_table(left, scope, scopes, catalog)
+            b = _column_table(right, scope, scopes, catalog)
+            if a is None or b is None or a[0] is b[0]:
+                continue
+            key_a = (a[1].lower(), left.name.lower())
+            key_b = (b[1].lower(), right.name.lower())
+            names[id(a[0])], names[id(b[0])] = a[1], b[1]
+            links.setdefault(id(a[0]), set()).add(id(b[0]))
+            links.setdefault(id(b[0]), set()).add(id(a[0]))
+            if many(key_a) and many(key_b):
+                shared = _ancestors(key_a, references) & _ancestors(key_b, references)
+                if shared and same_kind_of_id(key_a, key_b, references):
+                    parent = ("shared", min(shared))
+                    names[parent] = min(shared)[0]
+                    children.setdefault(parent, set()).update((id(a[0]), id(b[0])))
+            elif many(key_a) and key_b in _ancestors(key_a, references):
+                children.setdefault(id(b[0]), set()).add(id(a[0]))
+            elif many(key_b) and key_a in _ancestors(key_b, references):
+                children.setdefault(id(a[0]), set()).add(id(b[0]))
+        grouped = _grouped_tables(select, scope, scopes, catalog)
+        for parent, kids in children.items():
+            # A branch the GROUP BY goes through is a breakdown, not a
+            # multiplier: grouped by vendor, product -> productvendor has
+            # one row per product in each group.
+            kids = {k for k in kids
+                    if not (_reachable(k, links, avoid=parent) & grouped)}
+            if len(kids) >= 2:
+                found.append({
+                    "parent": names[parent],
+                    "children": sorted(names[k] for k in kids),
+                    "aggregate": aggregate,
+                })
+                break
+    return found
+
+
+def _reachable(start, links, avoid):
+    """Table nodes joined to `start`, directly or not, without passing
+    through `avoid`."""
+    seen, todo = set(), [start]
+    while todo:
+        node = todo.pop()
+        if node in seen or node == avoid:
+            continue
+        seen.add(node)
+        todo.extend(links.get(node, ()))
+    return seen
+
+
+def _grouped_tables(select, scope, scopes, catalog):
+    """ids of the table nodes whose columns the SELECT groups by
+    (GROUP BY 1 and GROUP BY <alias> follow the SELECT list)."""
+    group = select.args.get("group")
+    if not group:
+        return set()
+    projections = {p.alias_or_name.lower(): p for p in select.expressions}
+    tables = set()
+    for item in group.expressions:
+        if isinstance(item, exp.Literal) and item.is_int:
+            index = int(item.this) - 1
+            if 0 <= index < len(select.expressions):
+                item = select.expressions[index]
+        elif (isinstance(item, exp.Column) and not item.table
+              and item.name.lower() in projections):
+            item = projections[item.name.lower()]
+        for column in item.find_all(exp.Column):
+            found = _column_table(column, scope, scopes, catalog)
+            if found:
+                tables.add(id(found[0]))
+    return tables
+
+
+def fan_out_hint(found):
+    """The TOTALS MULTIPLIED BY THE JOINS block for correct_sql()."""
+    lines = ["TOTALS MULTIPLIED BY THE JOINS"]
+    for f in found:
+        lines.append(
+            f"- {f['parent']} is joined to {' and '.join(f['children'])}, which "
+            f"each have many rows for one {f['parent']} row. Every row of one is "
+            f"repeated for every row of the other, so {f['aggregate']} comes out "
+            "too big.")
+    lines.append("Total each of those tables on its own first - in a WITH query or "
+                 "a subquery in FROM, grouped by the key it joins on - then join "
+                 "the totals.")
     return "\n".join(lines) + "\n"

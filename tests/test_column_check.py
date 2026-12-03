@@ -138,6 +138,7 @@ class AgentFlow(unittest.TestCase):
         settings = mock.MagicMock()
         settings.query.check_columns = check
         settings.query.check_joins = True
+        settings.query.check_fan_out = True
         settings.query.pre_run_corrections = again
         with mock.patch.object(agent, "generate_sql", return_value=generated), \
              mock.patch.object(agent, "get_settings", return_value=settings), \

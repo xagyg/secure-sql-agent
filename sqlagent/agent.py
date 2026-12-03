@@ -52,8 +52,11 @@ from sqlagent.controls.row_scope import RowScopeError, apply_row_scope
 from sqlagent.execution.engines import active_dialect, active_engine
 from sqlagent.execution.sql_diagnostics import (
     AmbiguousColumnError,
+    FanOutError,
     JoinMismatchError,
     ambiguous_column_hint,
+    fan_out_hint,
+    find_fan_out,
     find_mismatched_joins,
     join_mismatch_hint,
     diagnose_sql_error,
@@ -433,6 +436,10 @@ def _check_before_running(sql, catalog):
       - a join of two key columns that hold different kinds of id
         (JoinMismatchError; only with query.check_joins, see
         find_mismatched_joins)
+      - SUM / COUNT / AVG over a table joined to two tables that each
+        have many rows per row of it, which repeats rows and inflates
+        the totals (FanOutError; only with query.check_fan_out, see
+        find_fan_out)
     """
     placeholders = find_placeholders(sql)
     if placeholders:
@@ -459,6 +466,13 @@ def _check_before_running(sql, catalog):
             names = "; ".join(f"{f['left']} = {f['right']}" for f in mismatched)
             logger.info(f"\n[sql] Pre-run check: join on unrelated columns - {names}")
             raise JoinMismatchError(mismatched)
+    if get_settings().query.check_fan_out:
+        fan_out = find_fan_out(sql, catalog)
+        if fan_out:
+            names = "; ".join(f"{f['parent']} -> {' and '.join(f['children'])}"
+                              for f in fan_out)
+            logger.info(f"\n[sql] Pre-run check: totals multiplied by the joins - {names}")
+            raise FanOutError(fan_out)
 
 
 # The answer to a query that ran and matched nothing.
@@ -882,7 +896,7 @@ def _execute_with_correction(question, schema, sql, generated_sql, withheld,
 # it costs a model call, not a database round trip, and the hint says
 # exactly what to fix. A database error after a correction still ends it.
 _PRE_RUN_ERRORS = (UnknownColumnError, PlaceholderError, AmbiguousColumnError,
-                   JoinMismatchError)
+                   JoinMismatchError, FanOutError)
 
 
 class _QueryMistake(Exception):
@@ -1004,6 +1018,11 @@ def _correction_hint(sql, ex, security, catalog):
     if isinstance(ex, JoinMismatchError):
         hint = join_mismatch_hint(ex.found)
         logger.info("\n[sql] Join hint for the correction:")
+        logger.info(hint.rstrip())
+        return hint
+    if isinstance(ex, FanOutError):
+        hint = fan_out_hint(ex.found)
+        logger.info("\n[sql] Totals hint for the correction:")
         logger.info(hint.rstrip())
         return hint
 

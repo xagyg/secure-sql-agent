@@ -20,6 +20,7 @@ from sqlagent.controls.security_context import SecurityContext
 from sqlagent.execution.sql_diagnostics import (
     find_mismatched_joins,
     join_mismatch_hint,
+    same_kind_of_id,
 )
 from tests.fixtures import make_catalog
 
@@ -98,6 +99,57 @@ BAD = ("SELECT c.company_name, COUNT(*) FROM orders o "
        "JOIN customers c ON c.customer_id = o.employee_id GROUP BY c.company_name")
 GOOD = ("SELECT c.company_name, COUNT(*) FROM orders o "
         "JOIN customers c ON c.customer_id = o.customer_id GROUP BY c.company_name")
+
+
+class SameKindOfId(unittest.TestCase):
+    """The hint's "matches" and "Use X instead" only name columns of the
+    same kind of id - not every column that ends at the same table
+    (AdventureWorks Q114: vendorid is not a salespersonid)."""
+
+    # The AdventureWorks shape: businessentity issues one id that person,
+    # vendor and store share; employee and salesperson are people.
+    REFERENCES = {}
+    for a, b in (
+        ("person.businessentityid", "businessentity.businessentityid"),
+        ("vendor.businessentityid", "businessentity.businessentityid"),
+        ("store.businessentityid", "businessentity.businessentityid"),
+        ("businessentityaddress.businessentityid", "businessentity.businessentityid"),
+        ("employee.businessentityid", "person.businessentityid"),
+        ("salesperson.businessentityid", "employee.businessentityid"),
+        ("customer.personid", "person.businessentityid"),
+        ("customer.storeid", "store.businessentityid"),
+        ("purchaseorderheader.vendorid", "vendor.businessentityid"),
+        ("salesorderheader.salespersonid", "salesperson.businessentityid"),
+        ("emailaddress.businessentityid", "person.businessentityid"),
+    ):
+        REFERENCES.setdefault(tuple(a.split(".")), set()).add(tuple(b.split(".")))
+
+    def same(self, a, b):
+        return same_kind_of_id(tuple(a.split(".")), tuple(b.split(".")), self.REFERENCES)
+
+    def test_related(self):
+        for a, b in (
+            ("customer.personid", "businessentityaddress.businessentityid"),
+            ("customer.storeid", "businessentityaddress.businessentityid"),
+            ("purchaseorderheader.vendorid", "vendor.businessentityid"),
+            ("purchaseorderheader.vendorid", "businessentityaddress.businessentityid"),
+            ("salesorderheader.salespersonid", "person.businessentityid"),
+            ("emailaddress.businessentityid", "employee.businessentityid"),
+        ):
+            with self.subTest(a=a, b=b):
+                self.assertTrue(self.same(a, b))
+                self.assertTrue(self.same(b, a))
+
+    def test_only_a_distant_ancestor_in_common(self):
+        for a, b in (
+            ("purchaseorderheader.vendorid", "salesorderheader.salespersonid"),
+            ("purchaseorderheader.vendorid", "person.businessentityid"),
+            ("customer.storeid", "customer.personid"),
+            ("vendor.businessentityid", "store.businessentityid"),
+        ):
+            with self.subTest(a=a, b=b):
+                self.assertFalse(self.same(a, b))
+                self.assertFalse(self.same(b, a))
 
 
 class InTheAgent(unittest.TestCase):
