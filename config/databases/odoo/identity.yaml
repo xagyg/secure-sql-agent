@@ -133,6 +133,52 @@ sql_examples:
       WHERE so.state = 'sale'
         AND so.date_order >= date_trunc('year', CURRENT_DATE)
       GROUP BY up.name ORDER BY revenue DESC
+  - question: which salespeople sold the most to customers in Australia?
+    note: >-
+      the salesperson's partner (sp, through res_users) and the customer
+      (c, through the order's partner) are different res_partner rows -
+      give each its own alias; country codes are on res_country.code
+    sql: >-
+      SELECT sp.name AS salesperson, SUM(so.amount_total) AS revenue
+      FROM sale_order so
+      JOIN res_users u ON u.id = so.user_id
+      JOIN res_partner sp ON sp.id = u.partner_id
+      JOIN res_partner p ON p.id = so.partner_id
+      JOIN res_partner c ON c.id = p.commercial_partner_id
+      JOIN res_country co ON co.id = c.country_id
+      WHERE so.state = 'sale' AND co.code = 'AU'
+      GROUP BY sp.name ORDER BY revenue DESC
+  - question: how many tasks does each project manager have?
+    note: >-
+      the project manager is project_project.user_id, a user - the name is
+      on the user's partner; project names are JSONB
+    sql: >-
+      SELECT pm.name AS project_manager, pr.name->>'en_US' AS project,
+             COUNT(t.id) AS tasks
+      FROM project_project pr
+      JOIN res_users u ON u.id = pr.user_id
+      JOIN res_partner pm ON pm.id = u.partner_id
+      LEFT JOIN project_task t ON t.project_id = pr.id AND t.active
+      WHERE pr.active
+      GROUP BY pm.name, pr.name->>'en_US' ORDER BY pm.name, project
+  - question: which vendors' products earn us the best margin?
+    note: >-
+      use the margin stored on the order line (ex-GST, so compare with
+      price_subtotal); product_supplierinfo has a row per price break, so
+      take DISTINCT vendor and product first or sales repeat; a product
+      with two vendors counts for both
+    sql: >-
+      SELECT v.name AS vendor, SUM(l.price_subtotal) AS net_revenue,
+             SUM(l.margin) AS margin,
+             ROUND(100 * SUM(l.margin) / NULLIF(SUM(l.price_subtotal), 0), 1) AS margin_pct
+      FROM sale_order_line l
+      JOIN sale_order so ON so.id = l.order_id
+      JOIN product_product pp ON pp.id = l.product_id
+      JOIN (SELECT DISTINCT product_tmpl_id, partner_id
+            FROM product_supplierinfo) si ON si.product_tmpl_id = pp.product_tmpl_id
+      JOIN res_partner v ON v.id = si.partner_id
+      WHERE so.state = 'sale' AND l.display_type IS NULL
+      GROUP BY v.name ORDER BY margin DESC
   - question: which customer invoices are overdue?
     sql: >-
       SELECT m.name, p.name AS customer, m.invoice_date_due, m.amount_residual
