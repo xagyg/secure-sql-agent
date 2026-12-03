@@ -129,6 +129,11 @@ tables:
   person.address:
     label: address
     aliases: [street_address, location]
+    description: >-
+      Has no businessentityid or customerid. Reach a person, store or vendor
+      through person.businessentityaddress (addressid, businessentityid).
+      Country: address -> person.stateprovince (stateprovinceid) ->
+      person.countryregion (countryregioncode).
     columns:
       addressline1: {label: address line 1, aliases: [street]}
       addressline2: {label: address line 2}
@@ -181,8 +186,12 @@ tables:
     aliases: [staff, worker, personnel, team_member]
     description: >-
       One row per employee; businessentityid is also the person id, so join
-      to person.person for the name. organizationnode is the org-chart path
-      (e.g. /1/1/); depth = number of "/" minus 1.
+      to person.person for the name. organizationnode is this employee's own
+      position in the org chart (e.g. /1/1/), not their manager. Their manager
+      is the employee m with m.organizationnode =
+      regexp_replace(e.organizationnode, '[^/]+/$', '') and e.organizationnode
+      <> '/' (the top employee, '/', has no manager). A manager is anyone who
+      is someone's manager. Depth = number of "/" minus 1.
     columns:
       jobtitle:       {label: job title, aliases: [title, position, role]}
       hiredate:       {label: hire date, aliases: [start_date, joined]}
@@ -195,7 +204,7 @@ tables:
       currentflag:    {label: current flag, description: "true = active employee"}
       nationalidnumber: {label: national id number, aliases: [ssn, tax_file_number]}
       loginid:        {label: login id, aliases: [username, network_login]}
-      organizationnode: {label: organization node, aliases: [org_chart, reports_to, manager]}
+      organizationnode: {label: organization node, aliases: [org_chart, org_position, hierarchy]}
     terms:
       current_employee:
         column: currentflag
@@ -263,9 +272,13 @@ tables:
     aliases: [item, sku, part, component, bike, bicycle, goods]
     description: >-
       Products sold (finishedgoodsflag = true) and parts used to make them.
-      Category is product -> productsubcategory -> productcategory.
+      Each row is one variant (one size and colour); variants of the same
+      product share productmodelid, so "a product in several sizes or
+      colours" means grouping by productmodelid. productnumber is unique per
+      variant. Category is product -> productsubcategory -> productcategory.
     columns:
-      productnumber:     {label: product number, aliases: [sku, part_number]}
+      productnumber:     {label: product number, aliases: [sku, part_number], description: "unique per variant"}
+      productmodelid:    {label: product model id, description: "shared by the size and colour variants of one product"}
       listprice:         {label: list price, aliases: [price, selling_price, retail_price]}
       standardcost:      {label: standard cost, aliases: [cost, unit_cost]}
       safetystocklevel:  {label: safety stock level, aliases: [minimum_stock]}
@@ -461,10 +474,13 @@ tables:
   purchasing.productvendor:
     label: product vendor
     aliases: [vendor_price, supplier_price, sourcing]
-    description: Which vendors supply which products, at what price and lead time.
+    description: >-
+      Which vendors supply which products, at what list price and lead time.
+      standardprice is a price list, not money spent: spend per vendor comes
+      from purchasing.purchaseorderheader.
     columns:
       averageleadtime: {label: average lead time, aliases: [lead_time], description: days}
-      standardprice:   {label: standard price, aliases: [vendor_price]}
+      standardprice:   {label: standard price, aliases: [vendor_price], description: "price list, not money spent"}
       lastreceiptcost: {label: last receipt cost}
       lastreceiptdate: {label: last receipt date}
       minorderqty:     {label: minimum order quantity, aliases: [moq]}
@@ -476,8 +492,10 @@ tables:
     aliases: [po, purchase]
     description: >-
       One row per purchase order. Total = subtotal + taxamt + freight
-      (totaldue was dropped in this port). employeeid is the buyer who
-      raised it.
+      (totaldue was dropped in this port). Money spent with a vendor
+      (purchasing value) is the sum of that total grouped by vendorid.
+      Delivery time in days = shipdate - orderdate. employeeid is the buyer
+      who raised it.
     columns:
       orderdate:  {label: order date}
       shipdate:   {label: ship date}
@@ -576,28 +594,31 @@ tables:
     label: sales order line
     aliases: [order_line, line_item, sales_order_detail, order_detail]
     description: >-
-      Lines of a sales order. Line total (dropped in this port) =
-      unitprice * (1 - unitpricediscount) * orderqty.
+      Lines of a sales order; the record of what was sold. A product has been
+      sold if it has a line here. Line total (dropped in this port) =
+      unitprice * (1 - unitpricediscount) * orderqty. unitpricediscount is a
+      fraction (0.1 = 10%). Sales under a special offer are the lines with
+      that specialofferid (1 = No Discount).
     columns:
       orderqty:          {label: order quantity, aliases: [quantity, qty, units]}
       unitprice:         {label: unit price, aliases: [price]}
-      unitpricediscount: {label: unit price discount, aliases: [discount]}
-      specialofferid:    {label: special offer id}
+      unitpricediscount: {label: unit price discount, aliases: [discount], description: "fraction: 0.1 = 10%, never divide by 100"}
+      specialofferid:    {label: special offer id, aliases: [promotion_id], description: "the offer the line was sold under; 1 = No Discount"}
       carriertrackingnumber: {label: carrier tracking number, aliases: [tracking_number]}
 
   sales.customer:
     label: customer
     aliases: [client, buyer, account]
     description: >-
-      A customer is a person (personid set, storeid NULL: an individual
-      retail customer), a store (storeid set, personid NULL), or a person
-      buying for a store (both set). Names: person.person via personid,
-      sales.store via storeid. Account number = 'AW' || lpad(customerid, 8, '0').
-      Address: an individual customer's is person.businessentityaddress
-      (businessentityid = customer.personid) -> person.address; a store's
-      is businessentityaddress (businessentityid = customer.storeid) ->
-      address. customerid is not an addressid. An order's own addresses
-      are salesorderheader.billtoaddressid and shiptoaddressid.
+      customerid is not a businessentityid or an addressid. Address: join
+      person.businessentityaddress on businessentityid = customer.personid
+      (a person) or customer.storeid (a store), then person.address on
+      addressid. An order's own addresses are salesorderheader.billtoaddressid
+      and shiptoaddressid. A customer is a person (personid set, storeid NULL:
+      an individual retail customer), a store (storeid set, personid NULL), or
+      a person buying for a store (both set). Names: person.person via
+      personid, sales.store via storeid. Account number =
+      'AW' || lpad(customerid, 8, '0').
     columns:
       personid:    {label: person id}
       storeid:     {label: store id}
@@ -682,8 +703,11 @@ tables:
   sales.specialoffer:
     label: special offer
     aliases: [promotion, discount, deal, promo]
+    description: >-
+      Sales under an offer are sales.salesorderdetail rows with that
+      specialofferid (1 = No Discount). discountpct is a fraction (0.5 = 50%).
     columns:
-      discountpct: {label: discount percent, aliases: [discount]}
+      discountpct: {label: discount percent, aliases: [discount], description: "fraction: 0.5 = 50%, never divide by 100"}
       startdate:   {label: start date}
       enddate:     {label: end date}
       minqty:      {label: minimum quantity}
@@ -691,7 +715,10 @@ tables:
 
   sales.specialofferproduct:
     label: special offer product
-    description: Which products each special offer applies to.
+    description: >-
+      Which products an offer could apply to: no sales. For sales under an
+      offer use sales.salesorderdetail.specialofferid; joining this table to
+      sales repeats rows.
 
   sales.salesreason:
     label: sales reason
