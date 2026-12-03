@@ -85,6 +85,20 @@ def reason_of(ex):
 # SQL parsing and structural safety
 # ---------------------------------------------------------------------------
 
+def parse_statements(sql, dialect):
+    """
+    sqlglot.parse() without the empty statements it reports for stray
+    semicolons: "SELECT 1;;" gives a None, and a comment after the last
+    semicolon ("SELECT 1; -- note") gives a comment-only Semicolon. Models
+    often end a query with a comment like that, and it isn't a second
+    statement. Anything with content still counts.
+    """
+    return [
+        statement for statement in sqlglot.parse(sql, read=dialect)
+        if statement is not None and not isinstance(statement, exp.Semicolon)
+    ]
+
+
 def parse_single_sql(sql):
     """
     Parse SQL and require exactly one statement. Raises SqlPolicyError.
@@ -93,7 +107,7 @@ def parse_single_sql(sql):
     keyword/string matching.
     """
     try:
-        statements = sqlglot.parse(sql, read=active_dialect())
+        statements = parse_statements(sql, active_dialect())
     except Exception as ex:
         # sqlglot underlines the bad token with terminal colour codes,
         # which show up as "←[4m" in a Windows console and in logs.

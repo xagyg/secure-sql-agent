@@ -156,6 +156,23 @@ class PrepareSql(unittest.TestCase):
         self.assertIn("Exactly one", reason)
         self.assertEqual(reason.code, sql_policy.SINGLE_STATEMENT)
 
+    def test_comment_after_final_semicolon_is_one_statement(self):
+        # sqlglot reports a comment after the last ";" (and a stray ";;")
+        # as an extra empty statement; the model often writes one.
+        for sql in ("SELECT company_name FROM customers; -- all customers",
+                    "SELECT company_name FROM customers; /* note */",
+                    "SELECT company_name FROM customers;;",
+                    "SELECT company_name FROM customers -- note\n;"):
+            with self.subTest(sql=sql):
+                self.assertIsNone(self.prepare(sql).failure_reason)
+
+    def test_second_statement_after_comment_still_blocked(self):
+        for sql in ("SELECT 1; -- note\nDELETE FROM customers",
+                    "SELECT 1; /* note */ SELECT 2"):
+            with self.subTest(sql=sql):
+                reason = self.prepare(sql).failure_reason
+                self.assertEqual(reason.code, sql_policy.SINGLE_STATEMENT)
+
     def test_unparseable(self):
         reason = self.prepare("SELECT FROM WHERE (").failure_reason
         self.assertIn("could not be parsed", reason)
