@@ -473,9 +473,19 @@ def _link_table_lines(catalog, by_reference, column_name, qualifier):
         linked = line.split(" through ", 1)[1].split(":", 1)[0]
         return re.search(rf"\b{re.escape(linked.split('.')[-1].lower())}\b", note) is not None
 
+    def linked_table(line):
+        return line.split(" through ", 1)[1].split(":", 1)[0]
+
     ordered = list(dict.fromkeys(outgoing + incoming))
     ordered.sort(key=lambda line: not named_in_note(line))
-    return ordered[:LINK_TABLE_SUGGESTIONS]
+    # One way to each table: Odoo Q65 got res_users -> res_partner twice
+    # (partner_id, and res_partner.buyer_id), which crowded out a third.
+    seen, lines = set(), []
+    for line in ordered:
+        if linked_table(line) not in seen:
+            seen.add(linked_table(line))
+            lines.append(line)
+    return lines[:LINK_TABLE_SUGGESTIONS]
 
 
 def _missing_column_lines(tree, by_reference, column_name, qualifier, noted):

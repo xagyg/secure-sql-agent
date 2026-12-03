@@ -208,6 +208,20 @@ class LinkTable(unittest.TestCase):
         self.assertIn("through public.shippers", links[0])
         self.assertTrue(any("through public.customers" in line for line in links))
 
+    def test_one_way_to_each_table(self):
+        # Odoo Q65: res_users -> res_partner by partner_id, and back by
+        # res_partner.buyer_id: listed twice, crowding out a third table.
+        catalog = make_catalog()
+        catalog.foreign_keys = list(catalog.foreign_keys) + [
+            {"from_table": "public.customers", "from_columns": ("account_manager_id",),
+             "to_table": "public.orders", "to_columns": ("order_id",)}]
+        text = missing_column_hint("SELECT o.company_name FROM orders o",
+                                   pg_error("o.company_name"), catalog)
+        links = [line for line in text.splitlines() if " reaches " in line]
+        self.assertEqual(sum("through public.customers" in line for line in links), 1)
+        self.assertIn("ON public.customers.customer_id = o.customer_id",
+                      next(line for line in links if "public.customers" in line))
+
 
 class NotAvailableCorrection(unittest.TestCase):
     """The correction answers DATA_NOT_AVAILABLE: the user is told the data
