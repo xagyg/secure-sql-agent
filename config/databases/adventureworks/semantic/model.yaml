@@ -187,11 +187,12 @@ tables:
     description: >-
       One row per employee; businessentityid is also the person id, so join
       to person.person for the name. organizationnode is this employee's own
-      position in the org chart (e.g. /1/1/), not their manager. Their manager
-      is the employee m with m.organizationnode =
-      regexp_replace(e.organizationnode, '[^/]+/$', '') and e.organizationnode
-      <> '/' (the top employee, '/', has no manager). A manager is anyone who
-      is someone's manager. Depth = number of "/" minus 1.
+      position in the org chart (e.g. /1/1/), not their manager. An employee's
+      manager is the employee whose node equals
+      regexp_replace(<employee's node>, '[^/]+/$', ''). The CEO's node is '/'
+      and the CEO has no manager, so leave out the employee whose own node is
+      '/' (never the manager's). A manager is anyone who is someone's manager;
+      the CEO is one. Depth = number of "/" minus 1.
     columns:
       jobtitle:       {label: job title, aliases: [title, position, role]}
       hiredate:       {label: hire date, aliases: [start_date, joined]}
@@ -610,10 +611,11 @@ tables:
     label: customer
     aliases: [client, buyer, account]
     description: >-
-      customerid is not a businessentityid or an addressid. Address: join
-      person.businessentityaddress on businessentityid = customer.personid
-      (a person) or customer.storeid (a store), then person.address on
-      addressid. An order's own addresses are salesorderheader.billtoaddressid
+      customerid is not a businessentityid or an addressid; customer has no
+      salespersonid (an order's salesperson is salesorderheader.salespersonid).
+      Address: join person.businessentityaddress ON
+      bea.businessentityid = COALESCE(c.storeid, c.personid) (never an OR
+      join), then person.address on addressid. An order's own addresses are salesorderheader.billtoaddressid
       and shiptoaddressid. A customer is a person (personid set, storeid NULL:
       an individual retail customer), a store (storeid set, personid NULL), or
       a person buying for a store (both set). Names: person.person via
